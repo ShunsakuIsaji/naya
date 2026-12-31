@@ -1,0 +1,108 @@
+package config
+
+import (
+	"fmt"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+const (
+	// noHome must not exist, so that tools cannot find stored credentials.
+	noHome      = "/nonexistent"
+	defaultPath = "/usr/bin:/bin"
+)
+
+// ResolveEnv reads secrets and variables and pins executables to absolute
+// paths. Error messages name variables but never show their values.
+func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
+	var errs Errors
+	fail := func(format string, args ...any) {
+		errs = append(errs, fmt.Errorf(c.file+": "+format, args...))
+	}
+	secret := func(where string, s *Secret, min int) {
+		v, _ := lookup(s.Env)
+		switch {
+		case v == "":
+			fail("%s: environment variable %s is not set", where, s.Env)
+		case len(v) < min:
+			fail("%s: the value of %s is too short (at least %d bytes)", where, s.Env, min)
+		case controlChars.MatchString(v):
+			fail("%s: the value of %s contains control characters", where, s.Env)
+		}
+		s.Value = v
+	}
+	if c.Token != nil {
+		secret("server.auth", c.Token, minTokenLen)
+	}
+	for _, o := range c.Operations {
+		if o.HTTP != nil && o.HTTP.Credential != nil {
+			secret(o.ID, o.HTTP.Credential, minSecretLen)
+		}
+		if o.CLI == nil {
+			continue
+		}
+		cli := o.CLI
+		p, err := exec.LookPath(cli.Command)
+		if err != nil || !filepath.IsAbs(p) {
+			fail("%s: command %q was not found as an executable on an absolute path", o.ID, cli.Command)
+		}
+		cli.Path = p
+
+		env := map[string]string{"HOME": noHome, "PATH": defaultPath}
+		order := []string{"HOME", "PATH"}
+		if cli.Ambient {
+			env, order = map[string]string{}, nil
+			for _, k := range []string{"HOME", "USER", "PATH"} {
+				if v, ok := lookup(k); ok {
+					env[k] = v
+					order = append(order, k)
+				}
+			}
+		}
+		for _, e := range cli.Env {
+			v := e.Value
+			if e.Secret != nil {
+				secret(o.ID, e.Secret, minSecretLen)
+				v = e.Secret.Value
+			} else if e.FromEnv != "" {
+				var ok bool
+				if v, ok = lookup(e.FromEnv); !ok {
+					fail("%s: environment variable %s is not set", o.ID, e.FromEnv)
+				}
+			}
+			if _, ok := env[e.Name]; !ok {
+				order = append(order, e.Name)
+			}
+			env[e.Name] = v
+		}
+		for _, k := range order {
+			cli.Environ = append(cli.Environ, k+"="+env[k])
+		}
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return errs
+}
+
+// ContainsSecret reports whether s contains a managed secret verbatim.
+func (c *Config) ContainsSecret(s string) bool {
+	hit := func(x *Secret) bool { return x != nil && x.Value != "" && strings.Contains(s, x.Value) }
+	if hit(c.Token) {
+		return true
+	}
+	for _, o := range c.Operations {
+		if o.HTTP != nil && hit(o.HTTP.Credential) {
+			return true
+		}
+		if o.CLI != nil {
+			for _, e := range o.CLI.Env {
+				if hit(e.Secret) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
