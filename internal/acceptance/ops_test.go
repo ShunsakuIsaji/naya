@@ -3,6 +3,7 @@ package acceptance
 import (
 	"net/http"
 	"os"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -72,6 +73,31 @@ func waitExit(t *testing.T, p *proc, within time.Duration) {
 	}
 }
 
+// wantExitZero checks SPEC §15 for a naya that has ended after a signal.
+func wantExitZero(t *testing.T, p *proc) {
+	t.Helper()
+	if code := p.cmd.ProcessState.ExitCode(); code != 0 {
+		t.Errorf("exit code = %d (%v), want 0", code, p.cmd.ProcessState)
+	}
+}
+
+func TestOPS02_IdleShutdownExitsWithZero(t *testing.T) {
+	t.Parallel()
+	for name, sig := range map[string]syscall.Signal{"SIGTERM": syscall.SIGTERM, "SIGINT": syscall.SIGINT} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := start(t, baseHTTP(), options{})
+			// An answered request shows that serve has finished starting.
+			wantError(t, p.get(t, "/none"), 404, "OPERATION_NOT_FOUND")
+			if err := p.cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			waitExit(t, p, 5*time.Second)
+			wantExitZero(t, p)
+		})
+	}
+}
+
 func TestOPS02_GracefulShutdown(t *testing.T) {
 	t.Parallel()
 	for name, sig := range map[string]syscall.Signal{"SIGTERM": syscall.SIGTERM, "SIGINT": syscall.SIGINT} {
@@ -96,7 +122,59 @@ func TestOPS02_GracefulShutdown(t *testing.T) {
 			}
 			wantBody(t, q.wait(t), `{"ok":true}`)
 			waitExit(t, p, 5*time.Second)
+			wantExitZero(t, p)
 			wantGroupGone(t, d.only(t).Pgid, time.Second)
+		})
+	}
+	// The same for HTTP operations, before and in the middle of the answer.
+	for name, sig := range map[string]syscall.Signal{"SIGTERM": syscall.SIGTERM, "SIGINT": syscall.SIGINT} {
+		t.Run(name+"_completes_running_http_requests", func(t *testing.T) {
+			t.Parallel()
+			release := make(chan struct{})
+			var gone atomic.Int32
+			u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/begun" {
+					w.Write([]byte(`{"ok":`))
+					w.(http.Flusher).Flush()
+				}
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					gone.Add(1)
+					return
+				}
+				if r.URL.Path == "/begun" {
+					w.Write([]byte(`true}`))
+				} else {
+					w.Write([]byte(`{"ok":true}`))
+				}
+			})
+			var ops []M
+			ids := []string{"silent", "begun"}
+			for _, id := range ids {
+				op := httpOp(id, "/"+id, u.URL, "/"+id, nil)
+				op["timeout"] = "30s"
+				ops = append(ops, op)
+			}
+			p := start(t, config(ops...), options{})
+			var running []*pending
+			for _, id := range ids {
+				running = append(running, p.async(request{target: "/" + id}))
+			}
+			waitFor(t, 5*time.Second, "the upstream was called", func() bool { return u.count() == len(ids) })
+			if err := p.cmd.Process.Signal(sig); err != nil {
+				t.Fatal(err)
+			}
+			waitFor(t, 3*time.Second, "new connections are refused", func() bool { return !p.accepts() })
+			if !p.running() || gone.Load() != 0 {
+				t.Error("the running requests were not given a grace period")
+			}
+			close(release)
+			for _, q := range running {
+				wantBody(t, q.wait(t), `{"ok":true}`)
+			}
+			waitExit(t, p, 5*time.Second)
+			wantExitZero(t, p)
 		})
 	}
 	t.Run("stops_what_exceeds_the_grace_period", func(t *testing.T) {
@@ -124,6 +202,7 @@ func TestOPS02_GracefulShutdown(t *testing.T) {
 			t.Fatal(err)
 		}
 		waitExit(t, p, 15*time.Second)
+		wantExitZero(t, p)
 		if took := time.Since(begin); took < 9*time.Second {
 			t.Errorf("exited after %v, want a grace period of 10s", took)
 		}

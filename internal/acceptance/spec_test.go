@@ -394,6 +394,43 @@ func TestSEC03_SecretInDocumentIsRefused(t *testing.T) {
 	}
 }
 
+// §13: such an error cannot name a place, so it names the cause: the OpenAPI
+// document contains a secret. §15: --check-env knows the secrets as well, and
+// a mistake in the configuration exits with 1.
+func TestSEC03_LeakErrorNamesItsCause(t *testing.T) {
+	t.Parallel()
+	key := unique("key-")
+	env := map[string]string{"KEY": key}
+	base := func() M {
+		c := baseHTTP()
+		setPath(c, "operations.0.http.credentials", M{"bearer": M{"secret_env": "KEY"}})
+		return c
+	}
+	wantCause := func(t *testing.T, out string) {
+		t.Helper()
+		if low := strings.ToLower(out); !strings.Contains(low, "openapi") || !strings.Contains(low, "secret") && !strings.Contains(out, "秘密") {
+			t.Errorf("the error does not say that the OpenAPI document contains a secret: %s", out)
+		}
+		mustNotContain(t, "error output", out, key)
+	}
+	good, port := prepare(t, base())
+	startText(t, good, port, options{env: env})
+	if code, _, errOut := runCLI(t, env, "validate", "-c", writeConfig(t, good), "--check-env"); code != 0 {
+		t.Fatalf("validate --check-env without a leak: exit code = %d, want 0\n%s", code, errOut)
+	}
+	c := base()
+	setPath(c, "operations.0.description", "Uses "+key)
+	text, port := prepare(t, c)
+	t.Run("serve", func(t *testing.T) { wantCause(t, refused(t, text, port, env)) })
+	t.Run("check_env", func(t *testing.T) {
+		code, out, errOut := runCLI(t, env, "validate", "-c", writeConfig(t, text), "--check-env")
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1", code)
+		}
+		wantCause(t, out+errOut)
+	})
+}
+
 // §10.3: a secret for a header must be sendable as it is. A CLI may need any.
 func TestCFG13_HeaderSecretsAreSendable(t *testing.T) {
 	t.Parallel()

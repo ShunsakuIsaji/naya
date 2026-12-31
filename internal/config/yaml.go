@@ -67,7 +67,7 @@ func (d *decoder) parse(data []byte) *yaml.Node {
 
 // expanded matches the places where {{name}} is replaced or, for literal, any
 // {{ is deliberately kept (SPEC §7.1). Malformed ones are reported later.
-var expanded = regexp.MustCompile(`^operations\[[0-9]+\]\.(cli\.args\[[0-9]+\](\.literal)?|http\.path|http\.query\..*)$`)
+var expanded = regexp.MustCompile(`(?s)^operations\[[0-9]+\]\.(cli\.args\[[0-9]+\](\.literal)?|http\.path|http\.query\..*)$`)
 
 // checkTree rejects duplicate keys, non-string keys, anchors, aliases and
 // any {{ where placeholders are not expanded.
@@ -94,6 +94,10 @@ func (d *decoder) checkTree(n *yaml.Node, path string) {
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k := n.Content[i]
 		tagNumber(k)
+		if k.Kind == yaml.AliasNode || k.Anchor != "" {
+			d.errorf(k, path, "anchors and aliases are not supported")
+			continue
+		}
 		if k.Kind != yaml.ScalarNode || k.Tag != "!!str" {
 			d.errorf(k, path, "keys must be strings")
 			continue

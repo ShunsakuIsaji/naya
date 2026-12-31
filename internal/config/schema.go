@@ -255,6 +255,13 @@ func (d *decoder) checkInput(n *yaml.Node, path string, s *schema.Schema) {
 			d.errorf(n, at, "input type must be string, integer or boolean")
 			continue
 		}
+		if c.HasType("integer") {
+			for _, v := range append(slices.Clone(c.Enum), c.Const) {
+				if num, ok := v.(json.Number); ok && !schema.IsInt64(num) {
+					d.errorf(n, at, "enum and const values must be signed 64-bit integers")
+				}
+			}
+		}
 		if c.HasType("string") {
 			if c.Enum == nil && c.MaxLength == nil {
 				d.errorf(n, at, "string input needs enum or maxLength")

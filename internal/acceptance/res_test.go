@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -400,6 +401,126 @@ func TestRES10_ErrorTable(t *testing.T) {
 				t.Errorf("message of %s varies: %q and %q", s.code, prev, m)
 			}
 			messages[s.code] = m
+		})
+	}
+}
+
+// SPEC §9: `message` is a fixed text. What differs between two failures of the
+// same code is in `details`, if anywhere.
+func TestRES10_MessageDependsOnlyOnCode(t *testing.T) {
+	t.Parallel()
+	same := func(t *testing.T, code string, errs map[string]apiError) {
+		t.Helper()
+		byMessage := map[string][]string{}
+		for name, e := range errs {
+			byMessage[e.Message] = append(byMessage[e.Message], name)
+		}
+		if len(byMessage) != 1 {
+			t.Errorf("message of %s varies: %s", code, mustJSON(byMessage))
+		}
+	}
+	t.Run("INVALID_INPUT", func(t *testing.T) {
+		t.Parallel()
+		w := newInputWorld(t)
+		d := newDummy(t, "tool")
+		p := start(t, config(
+			echoOp(d, "head", A{"{{v}}"}, M{"v": str("^.*$")}),
+			echoOp(d, "constant", A{"v={{v}}"}, M{"v": M{"type": "string", "pattern": "^.*$", "maxLength": 9, "const": "x"}}),
+			echoOp(d, "short", A{"v={{v}}"}, M{"v": M{"type": "string", "pattern": "^.*$", "minLength": 3, "maxLength": 9}}),
+		), options{})
+		const item = "/h/a1?"
+		errs := map[string]apiError{}
+		for rule, r := range map[string]*response{
+			"pattern":              w.p.get(t, "/h/A-1?"+goodQuery),
+			"maxLength":            w.p.get(t, item+"text="+strings.Repeat("a", 500)+"&mode=fast&n=7&flag=true"),
+			"enum":                 w.p.get(t, item+"text=ab&mode=none&n=7&flag=true"),
+			"minimum":              w.p.get(t, item+"text=ab&mode=fast&n=-987654321&flag=true"),
+			"maximum":              w.p.get(t, item+"text=ab&mode=fast&n=987654321&flag=true"),
+			"type":                 w.p.get(t, item+"text=ab&mode=fast&n=x&flag=true"),
+			"required":             w.p.get(t, item+"text=ab&mode=fast&n=7"),
+			"duplicate":            w.p.get(t, item+goodQuery+"&text=ab"),
+			"encoding":             w.p.get(t, item+"text=%zz&mode=fast&n=7&flag=true"),
+			"additionalProperties": w.p.get(t, item+goodQuery+"&other=1"),
+			"body":                 w.p.do(t, request{target: item + goodQuery, body: "x"}),
+			"not":                  p.get(t, "/head?v=-x"),
+			"const":                p.get(t, "/constant?v=y"),
+			"minLength":            p.get(t, "/short?v=ab"),
+		} {
+			e := wantError(t, r, 400, "INVALID_INPUT")
+			wantDetail(t, e, "rule", rule)
+			errs[rule] = e
+		}
+		same(t, "INVALID_INPUT", errs)
+	})
+	t.Run("UPSTREAM_ERROR", func(t *testing.T) {
+		t.Parallel()
+		u := newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			code, _ := strconv.Atoi(strings.TrimPrefix(r.URL.Path, "/"))
+			w.WriteHeader(code)
+		})
+		p := start(t, config(httpOp("status", "/status/{c}", u.URL, "/{{c}}", M{"c": integer()})), options{})
+		errs := map[string]apiError{}
+		for _, code := range []string{"302", "400", "401", "404", "429", "500", "503", "599"} {
+			errs[code] = wantError(t, p.get(t, "/status/"+code), 502, "UPSTREAM_ERROR")
+			wantDetail(t, errs[code], "upstream_status", code)
+		}
+		same(t, "UPSTREAM_ERROR", errs)
+	})
+	t.Run("EXECUTION_FAILED", func(t *testing.T) {
+		t.Parallel()
+		d, gone := newDummy(t, "tool"), newDummy(t, "gone")
+		ops := []M{cliOp("gone", "/gone", gone.exe, A{}, gone.env(nil), nil)}
+		exits := []string{"1", "2", "7", "127", "255"}
+		for _, n := range exits {
+			code, _ := strconv.Atoi(n)
+			ops = append(ops, cliOp("exit"+n, "/exit"+n, d.exe, A{}, d.env(M{"exit": code}), nil))
+		}
+		p := start(t, config(ops...), options{})
+		if err := os.Remove(gone.exe); err != nil {
+			t.Fatal(err)
+		}
+		errs := map[string]apiError{"not started": wantError(t, p.get(t, "/gone"), 502, "EXECUTION_FAILED")}
+		for _, n := range exits {
+			errs[n] = wantError(t, p.get(t, "/exit"+n), 502, "EXECUTION_FAILED")
+			wantDetail(t, errs[n], "exit_code", n)
+		}
+		same(t, "EXECUTION_FAILED", errs)
+	})
+	t.Run("EXTRACTION_FAILED", func(t *testing.T) {
+		t.Parallel()
+		bodies := map[string]string{"empty": "", "syntax": "{", "no_result": "{}", "two_results": "[1,2]", "thrown": `"x"`}
+		p := scripted(t, bodies, func(op M) {
+			op["response"].(M)["extract"] = `if type == "string" then error(.) else .[] end`
+		})
+		errs := map[string]apiError{}
+		for name := range bodies {
+			errs[name] = wantError(t, p.get(t, "/"+name), 502, "EXTRACTION_FAILED")
+		}
+		same(t, "EXTRACTION_FAILED", errs)
+	})
+}
+
+// SPEC §8: on_empty_stdout is about an empty stdout. White space is not empty:
+// it is no JSON document, and as text it is a string.
+func TestRES06_BlankStdoutIsNotEmpty(t *testing.T) {
+	t.Parallel()
+	d := newDummy(t, "tool")
+	blanks := map[string]string{"space": " ", "newline": "\n", "crlf": "\r\n", "mixed": " \t\r\n \n"}
+	op := func(id, format, out string) M {
+		o := cliOp(id, "/"+id, d.exe, A{}, d.env(M{"stdout": out}), nil)
+		o["response"] = M{"format": format, "extract": "{got: .}", "on_empty_stdout": nil}
+		return o
+	}
+	ops := []M{op("nothing", "json", "")}
+	for name, out := range blanks {
+		ops = append(ops, op("json_"+name, "json", out), op("text_"+name, "text", out))
+	}
+	p := start(t, config(ops...), options{})
+	wantBody(t, p.get(t, "/nothing"), `{"got":null}`)
+	for name, out := range blanks {
+		t.Run(name, func(t *testing.T) {
+			wantError(t, p.get(t, "/json_"+name), 502, "EXTRACTION_FAILED")
+			wantBody(t, p.get(t, "/text_"+name), mustJSON(M{"got": out}))
 		})
 	}
 }

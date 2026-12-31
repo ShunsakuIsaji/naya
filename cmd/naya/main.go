@@ -133,6 +133,9 @@ func serve(file string, debug bool, log *slog.Logger) int {
 		list = config.Errors{err}
 	}
 	for _, e := range list {
+		if cfg != nil {
+			e = cfg.Withhold(e)
+		}
 		log.Error("startup failed", "error", e.Error())
 	}
 	return exitConfig

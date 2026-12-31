@@ -38,7 +38,7 @@ var (
 	urlLiteral   = regexp.MustCompile(`^([A-Za-z0-9._~!$&'()*+,;=:@-]|%[0-9A-Fa-f]{2})+$`)
 	routeVar     = regexp.MustCompile(`^\{([a-zA-Z_][a-zA-Z0-9_]*)\}$`)
 	placeholder  = regexp.MustCompile(`\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}`)
-	controlChars = regexp.MustCompile(`[\x00-\x1f\x7f]`)
+	controlChars = regexp.MustCompile(`[\x00-\x1f\x7f-\x9f]`)
 )
 
 // Secret is a value read through secret_env.
@@ -489,7 +489,7 @@ func (d *decoder) header(n *yaml.Node, path, name string) {
 	if !headerName.MatchString(name) {
 		d.errorf(n, path, "invalid header name %q", name)
 	}
-	for _, bad := range []string{"Host", "Content-Length", "Transfer-Encoding", "Connection", "Accept-Encoding"} {
+	for _, bad := range []string{"Host", "Content-Length", "Transfer-Encoding", "Connection", "Accept-Encoding", "Trailer"} {
 		if strings.EqualFold(name, bad) {
 			d.errorf(n, path, "header %q cannot be set", name)
 		}
@@ -733,10 +733,7 @@ func (c *Config) CommandPaths() map[string]string {
 		if o.CLI == nil {
 			continue
 		}
-		paths[o.ID] = o.CLI.Path
-		if c.ContainsSecret(o.CLI.Path) {
-			paths[o.ID] = "(withheld: contains a secret)"
-		}
+		paths[o.ID] = c.ForLog(o.CLI.Path)
 	}
 	return paths
 }

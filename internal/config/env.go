@@ -1,12 +1,16 @@
 package config
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -97,11 +101,25 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 	// The configuration may repeat a secret, for example in a path. This is
 	// checked last because an error can precede the secret it shows.
 	for i, err := range errs {
-		if c.showsSecret(err.Error()) {
-			errs[i] = errors.New("an error message is withheld because the configuration contains the value of a secret_env variable")
-		}
+		errs[i] = c.Withhold(err)
 	}
 	return errs
+}
+
+// Withhold replaces a startup error whose text shows a managed secret.
+func (c *Config) Withhold(err error) error {
+	if c.showsSecret(err.Error()) {
+		return errors.New("an error message is withheld because it contains the value of a secret_env variable")
+	}
+	return err
+}
+
+// ForLog returns text for the startup log, or a note if it shows a secret.
+func (c *Config) ForLog(text string) string {
+	if c.LogShowsSecret(text) {
+		return "(withheld: contains a secret)"
+	}
+	return text
 }
 
 // addSecret registers a value for ContainsSecret. Tools and HTTP often strip
@@ -121,7 +139,15 @@ func (c *Config) showsSecret(msg string) bool {
 			return true
 		}
 	}
-	return c.ContainsSecret(msg)
+	return c.LogShowsSecret(msg)
+}
+
+// LogShowsSecret is ContainsSecret for text that is to be logged. Escaping it
+// for the log can produce a secret that contains a backslash.
+func (c *Config) LogShowsSecret(text string) bool {
+	var line bytes.Buffer
+	slog.NewJSONHandler(&line, nil).Handle(context.Background(), slog.NewRecord(time.Time{}, 0, text, 0))
+	return c.ContainsSecret(text) || c.ContainsSecret(line.String())
 }
 
 // ContainsSecret reports whether s contains a managed secret verbatim.

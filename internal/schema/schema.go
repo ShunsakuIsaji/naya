@@ -269,6 +269,9 @@ func parseNumber(n json.Number) number {
 	return number{r: r}
 }
 
+// IsInt64 reports whether the value of n is a signed 64-bit integer.
+func IsInt64(n json.Number) bool { return parseNumber(n).r == nil }
+
 func (n number) isInt() bool { return n.r == nil || n.r.IsInt() }
 
 func (n number) rat() *big.Rat {

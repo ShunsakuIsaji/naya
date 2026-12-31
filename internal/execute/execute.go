@@ -7,6 +7,7 @@ import (
 	"errors"
 	"runtime"
 	"strconv"
+	"time"
 
 	"github.com/ShunsakuIsaji/naya/internal/config"
 )
@@ -130,8 +131,14 @@ func PanicLocations() []string {
 	}
 }
 
+// interrupted returns nil if ctx has not ended. The deadline is compared with
+// the clock as well, because the standard library also applies it to sockets,
+// where it can expire shortly before ctx itself does.
 func interrupted(ctx context.Context) *Error {
+	deadline, ok := ctx.Deadline()
 	switch err := ctx.Err(); {
+	case err == nil && ok && !time.Now().Before(deadline):
+		return fail(Timeout)
 	case err == nil:
 		return nil
 	case errors.Is(err, context.DeadlineExceeded):

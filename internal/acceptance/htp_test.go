@@ -184,6 +184,25 @@ func TestHTP05_NonSuccessStatus(t *testing.T) {
 	}
 }
 
+// SPEC §7.2 and §9: 101 ends the exchange like a final answer, but is not 2xx.
+func TestHTP05_SwitchingProtocolsIsNoSuccess(t *testing.T) {
+	t.Parallel()
+	const head = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: other\r\n\r\n"
+	answers := map[string]string{"with_data": head + `{"v":1}`, "without_data": head}
+	url, count := rawUpstream(t, answers)
+	p := start(t, config(bothFormats(url, names(answers))...), options{})
+	for _, name := range names(answers) {
+		for _, format := range []string{"json", "text"} {
+			t.Run(format+"_"+name, func(t *testing.T) {
+				wantDetail(t, wantError(t, p.get(t, "/"+format+"/"+name), 502, "UPSTREAM_ERROR"), "upstream_status", "101")
+			})
+		}
+	}
+	if n := count.Load(); n != 4 {
+		t.Errorf("the upstream received %d requests, want 4", n)
+	}
+}
+
 // offlineHost is refused by Go's own resolver without any DNS query (RFC 7686).
 const offlineHost = "naya-acceptance.onion"
 

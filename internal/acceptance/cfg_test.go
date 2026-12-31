@@ -297,6 +297,14 @@ func TestCFG11_NoAuthRequiresLoopback(t *testing.T) {
 		{name: "ipv4_any", base: baseHTTP, break_: set("server.listen", "0.0.0.0:PORT"), op: -1, words: words},
 		{name: "ipv6_any", base: baseHTTP, break_: set("server.listen", "[::]:PORT"), op: -1, words: words},
 		{name: "no_host", base: baseHTTP, break_: set("server.listen", ":PORT"), op: -1, words: words},
+		// The machine lacks these addresses, so a serve that accepted them would
+		// fail anyway; the plain validate of runBad tells the difference.
+		{name: "ipv4_documentation", base: baseHTTP, break_: set("server.listen", "192.0.2.1:PORT"), op: -1, words: words},
+		{name: "ipv4_private", base: baseHTTP, break_: set("server.listen", "10.0.0.1:PORT"), op: -1, words: words},
+		{name: "ipv4_below_loopback", base: baseHTTP, break_: set("server.listen", "126.255.255.255:PORT"), op: -1, words: words},
+		{name: "ipv4_above_loopback", base: baseHTTP, break_: set("server.listen", "128.0.0.1:PORT"), op: -1, words: words},
+		{name: "ipv6_documentation", base: baseHTTP, break_: set("server.listen", "[2001:db8::1]:PORT"), op: -1, words: words},
+		{name: "ipv6_link_local", base: baseHTTP, break_: set("server.listen", "[fe80::1]:PORT"), op: -1, words: words},
 	})
 	t.Run("bearer_may_listen_elsewhere", func(t *testing.T) {
 		t.Parallel()

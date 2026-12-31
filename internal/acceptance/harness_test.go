@@ -319,6 +319,8 @@ type options struct {
 	stderr *os.File
 	// wrap is put before the command line of naya and must exec it.
 	wrap []string
+	// tty becomes stdin and the controlling terminal if set.
+	tty *os.File
 }
 
 // unset removes a variable from the minimal environment.
@@ -385,9 +387,15 @@ func launch(t *testing.T, cfgText string, port int, o options) *proc {
 		p.cmd.Stderr = o.stderr
 	}
 	// An open, silent stdin: a child that inherits it would block (CLI-09).
-	stdin, err := p.cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
+	var stdin io.Closer = io.NopCloser(nil)
+	if o.tty != nil {
+		p.cmd.Stdin = o.tty
+		p.cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	} else {
+		var err error
+		if stdin, err = p.cmd.StdinPipe(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := p.cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -689,7 +697,42 @@ func wantError(t *testing.T, r *response, status int, code string) apiError {
 	if id := r.header.Get("X-Request-Id"); id == "" || id != e.RequestID {
 		t.Errorf("X-Request-Id = %q, request_id = %q", id, e.RequestID)
 	}
+	checkDetails(t, e, r.body)
 	return e
+}
+
+// checkDetails allows exactly what the table of SPEC §9 lists for each code.
+func checkDetails(t *testing.T, e apiError, body []byte) {
+	t.Helper()
+	var required, optional []string
+	switch e.Code {
+	case "INVALID_INPUT":
+		required, optional = []string{"rule"}, []string{"field"}
+	case "UPSTREAM_ERROR":
+		required = []string{"upstream_status"}
+	case "EXECUTION_FAILED":
+		optional = []string{"exit_code"} // "if any"; the tests of CLI-10 tell when
+	}
+	for _, k := range required {
+		if _, ok := e.Details[k]; !ok {
+			t.Errorf("details of %s lack %s: %s", e.Code, k, body)
+		}
+	}
+	for k, v := range e.Details {
+		if !slices.Contains(required, k) && !slices.Contains(optional, k) {
+			t.Errorf("details of %s have the extra item %s: %s", e.Code, k, body)
+			continue
+		}
+		s, isText := v.(string)
+		n, isNumber := v.(json.Number)
+		if k == "rule" || k == "field" {
+			if !isText || s == "" {
+				t.Errorf("details.%s = %v, want a non-empty string", k, v)
+			}
+		} else if i, err := n.Int64(); !isNumber || err != nil || i < 1 {
+			t.Errorf("details.%s = %v, want a positive integer", k, v)
+		}
+	}
 }
 
 func wantDetail(t *testing.T, e apiError, key, want string) {
@@ -1000,3 +1043,10 @@ func wantLocated(t *testing.T, cfg M, out string, op int, words []string) {
 }
 
 func deadBaseWith(port int) string { return fmt.Sprintf("http://127.0.0.1:%d", port) }
+
+func touch(t *testing.T, path string) {
+	t.Helper()
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -27,6 +27,8 @@ const (
 	killGrace     = 2 * time.Second
 	headerTimeout = 5 * time.Second
 	writeTimeout  = 10 * time.Second
+	// bodyTimeout bounds the wait for a body, which is never used.
+	bodyTimeout = time.Second
 	// net/http allows 4 KiB on top of MaxHeaderBytes, for 32 KiB in total.
 	maxHeaderBytes = 28 << 10
 	// The whole captured stderr is searched for secrets, but only this much
@@ -94,7 +96,10 @@ func (s *Server) Run(ctx context.Context) error {
 		MaxHeaderBytes:               maxHeaderBytes,
 		DisableGeneralOptionsHandler: true,
 		BaseContext:                  func(net.Listener) context.Context { return base },
-		ErrorLog:                     log.New(fixedLog{s.log}, "", 0),
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			return context.WithValue(ctx, clientConnKey{}, c)
+		},
+		ErrorLog: log.New(fixedLog{s.log}, "", 0),
 		ConnState: func(c net.Conn, state http.ConnState) {
 			// The write deadline of one response must not affect the next.
 			if state == http.StateIdle {
@@ -102,10 +107,10 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 		},
 	}
-	s.log.Info("listening", "address", addr.String(), "ambient_operations", s.cfg.AmbientOperations(), "commands", s.cfg.CommandPaths())
+	s.log.Info("listening", "address", s.cfg.ForLog(addr.String()), "ambient_operations", s.cfg.AmbientOperations(), "commands", s.cfg.CommandPaths())
 
 	failed := make(chan error, 1)
-	go func() { failed <- srv.Serve(ln) }()
+	go func() { failed <- srv.Serve(clientListener{ln.(*net.TCPListener)}) }()
 	select {
 	case err := <-failed:
 		return err
@@ -140,6 +145,8 @@ type record struct {
 	operation string
 	result    execute.Result
 	slot      bool // a concurrency slot is held
+	// ending is the connection if it cannot be used for another request.
+	ending *clientConn
 }
 
 // release gives the slot back once processing has ended, which can be after
@@ -171,14 +178,20 @@ func (s *Server) release(id string, rec *record) {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
-	id := requestID()
 	h := w.Header()
-	h.Set("X-Request-Id", id)
 	if hasBody(r) {
 		// The body is never read; do not wait for a slow sender either.
 		h.Set("Connection", "close")
-		http.NewResponseController(w).SetReadDeadline(start.Add(time.Second))
+		http.NewResponseController(w).SetReadDeadline(start.Add(bodyTimeout))
 	}
+	if !supportedExpect(r) {
+		// The same answer as net/http gives if it notices.
+		h.Set("Connection", "close")
+		w.WriteHeader(http.StatusExpectationFailed)
+		return
+	}
+	id := requestID()
+	h.Set("X-Request-Id", id)
 
 	var rec record
 	defer s.release(id, &rec)
@@ -206,6 +219,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.Set("Allow", http.MethodGet)
 		}
 	}
+	if rec.ending != nil {
+		h.Set("Connection", "close")
+	}
 	h.Set("Content-Type", "application/json")
 	h.Set("Content-Length", strconv.Itoa(len(body)))
 	rc := http.NewResponseController(w)
@@ -226,6 +242,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		body = body[last:]
 	}
 	w.Write(body)
+	if rec.ending != nil {
+		// The slot no longer accounts for the memory of the response, and the
+		// client can hold up what follows.
+		rec.result, body = execute.Result{}, nil
+		if rc.Flush() == nil {
+			rec.ending.linger()
+		}
+	}
+}
+
+// supportedExpect reports whether 100-continue is all that the client expects.
+// net/http looks only at the first Expect line, and only for that word in it.
+func supportedExpect(r *http.Request) bool {
+	for _, line := range r.Header["Expect"] {
+		for v := range strings.SplitSeq(line, ",") {
+			v = strings.Trim(v, " \t")
+			if v != "" && !strings.EqualFold(v, "100-continue") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // guard turns a panic into an internal error. The panic value may contain
@@ -281,6 +319,14 @@ func (s *Server) handle(r *http.Request, start time.Time, rec *record) ([]byte, 
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), start.Add(op.Timeout))
 	defer cancel()
+	if c, ok := ctx.Value(clientConnKey{}).(*clientConn); ok {
+		c.watch(cancel)
+		defer func() {
+			if c.unwatch() {
+				rec.ending = c
+			}
+		}()
+	}
 	rec.result, fault = execute.Run(ctx, s.cfg, op, values)
 	return rec.result.Body, fault
 }
@@ -334,10 +380,11 @@ func (s *Server) logRequest(id string, start time.Time, rec *record, fault *exec
 		attrs = append(attrs, "upstream_status", res.UpstreamStatus)
 	}
 	if s.debug && len(res.Stderr) > 0 {
-		if s.cfg.ContainsSecret(string(res.Stderr)) {
+		head := string(res.Stderr[:min(len(res.Stderr), debugStderr)])
+		if s.cfg.LogShowsSecret(string(res.Stderr)) || s.cfg.LogShowsSecret(head) {
 			attrs = append(attrs, "stderr_withheld", true)
 		} else {
-			attrs = append(attrs, "stderr", string(res.Stderr[:min(len(res.Stderr), debugStderr)]))
+			attrs = append(attrs, "stderr", head)
 		}
 	}
 	s.log.Info("request", attrs...)
