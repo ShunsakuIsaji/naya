@@ -145,7 +145,7 @@ MCPへの対応は将来的なアダプターとして検討するが、初期�
 
 ## Project status
 
-SPEC v0.2のMVPを実装済みである。設定例のAWS CLI操作は、実際のサービスではまだ確認していない。
+SPEC v0.2のMVPを実装済みである。設定例のAWS CLI操作は、AWS CLI v2.44.11とローカルの模擬サーバーで、一覧あり、0件、アクセス拒否の3通りを確認した（2026-12-31）。実際のAWSではまだ確認していない。
 
 - [SPEC.md](SPEC.md) — 技術仕様
 - [ACCEPTANCE.md](ACCEPTANCE.md) — 受け入れ条件
