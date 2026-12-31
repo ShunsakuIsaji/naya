@@ -110,6 +110,9 @@ func serve(file string, debug bool, log *slog.Logger) int {
 	// has cleaned up its child processes.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
+	// Losing the reader of the log must not kill naya. Unlike Ignore, Notify
+	// is not inherited by child processes.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 
 	cfg, err := config.Load(file)
 	if err == nil {

@@ -18,6 +18,7 @@ const (
 // paths. Error messages name variables but never show their values.
 func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 	var errs Errors
+	c.secrets = nil
 	fail := func(format string, args ...any) {
 		errs = append(errs, fmt.Errorf("%s: %s", c.file, fmt.Sprintf(format, args...)))
 	}
@@ -26,10 +27,14 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 		switch {
 		case v == "":
 			fail("%s: environment variable %s is not set", where, s.Env)
+		case strings.TrimSpace(v) == "":
+			fail("%s: the value of %s is blank", where, s.Env)
 		case len(v) < min:
 			fail("%s: the value of %s is too short (at least %d bytes)", where, s.Env, min)
 		case header && (controlChars.MatchString(v) || strings.TrimSpace(v) != v):
 			fail("%s: the value of %s cannot be sent as an HTTP header (control characters or surrounding spaces)", where, s.Env)
+		default:
+			c.addSecret(v)
 		}
 		s.Value = v
 	}
@@ -89,22 +94,20 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 	return errs
 }
 
+// addSecret registers a value for ContainsSecret. Tools and HTTP often strip
+// surrounding space, so the trimmed value counts as the secret too.
+func (c *Config) addSecret(v string) {
+	c.secrets = append(c.secrets, v)
+	if t := strings.TrimSpace(v); t != v && len(t) >= minSecretLen {
+		c.secrets = append(c.secrets, t)
+	}
+}
+
 // ContainsSecret reports whether s contains a managed secret verbatim.
 func (c *Config) ContainsSecret(s string) bool {
-	hit := func(x *Secret) bool { return x != nil && x.Value != "" && strings.Contains(s, x.Value) }
-	if hit(c.Token) {
-		return true
-	}
-	for _, o := range c.Operations {
-		if o.HTTP != nil && hit(o.HTTP.Credential) {
+	for _, x := range c.secrets {
+		if strings.Contains(s, x) {
 			return true
-		}
-		if o.CLI != nil {
-			for _, e := range o.CLI.Env {
-				if hit(e.Secret) {
-					return true
-				}
-			}
 		}
 	}
 	return false

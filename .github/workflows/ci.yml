@@ -25,6 +25,8 @@ jobs:
           fi
       - run: go vet ./...
       - run: go test -race ./...
+        env:
+          NAYA_TEST_RACE: "1"
       - name: fuzz
         run: |
           found=0
@@ -34,7 +36,7 @@ jobs:
             for name in $(grep '^Fuzz' <<< "$listed" || true); do
               found=1
               echo "== $pkg $name"
-              go test -run '^$' -fuzz "^$name\$" -fuzztime 30s "$pkg"
+              go test -run '^$' -fuzz "^$name\$" -fuzztime 30s -fuzzminimizetime 10x "$pkg"
             done
           done
           if [ "$found" = 0 ]; then

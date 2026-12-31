@@ -13,7 +13,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -27,6 +26,7 @@ const (
 	// killGrace lets canceled operations kill their processes and answer.
 	killGrace     = 2 * time.Second
 	headerTimeout = 5 * time.Second
+	writeTimeout  = 10 * time.Second
 	// net/http allows 4 KiB on top of MaxHeaderBytes, for 32 KiB in total.
 	maxHeaderBytes = 28 << 10
 	// The whole captured stderr is searched for secrets, but only this much
@@ -83,6 +83,12 @@ func (s *Server) Run(ctx context.Context) error {
 		DisableGeneralOptionsHandler: true,
 		BaseContext:                  func(net.Listener) context.Context { return base },
 		ErrorLog:                     log.New(fixedLog{s.log}, "", 0),
+		ConnState: func(c net.Conn, state http.ConnState) {
+			// The write deadline of one response must not affect the next.
+			if state == http.StateIdle {
+				c.SetWriteDeadline(time.Time{})
+			}
+		},
 	}
 	s.log.Info("listening", "address", addr.String(), "ambient_operations", s.cfg.AmbientOperations())
 
@@ -121,6 +127,29 @@ func (l fixedLog) Write(p []byte) (int, error) {
 type record struct {
 	operation string
 	result    execute.Result
+	slot      bool // a concurrency slot is held
+}
+
+// release gives the slot back once nothing runs in the background any more.
+func (s *Server) release(rec *record) {
+	if !rec.slot {
+		return
+	}
+	rec.slot = false
+	done := rec.result.Done
+	if done == nil {
+		<-s.slots
+		return
+	}
+	select {
+	case <-done:
+		<-s.slots
+	default:
+		go func() {
+			<-done
+			<-s.slots
+		}()
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -135,6 +164,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var rec record
+	defer s.release(&rec)
 	body, fault := s.guard(r, start, id, &rec)
 	s.logRequest(id, start, &rec, fault)
 
@@ -161,7 +191,23 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	h.Set("Content-Type", "application/json")
 	h.Set("Content-Length", strconv.Itoa(len(body)))
+	rc := http.NewResponseController(w)
+	rc.SetWriteDeadline(time.Now().Add(writeTimeout))
 	w.WriteHeader(status)
+	// The slot is held while a slow client keeps the response in memory, but
+	// released before the last byte: a client that has the whole response can
+	// rely on the slot being free.
+	if rec.slot {
+		last := len(body) - 1
+		if _, err := w.Write(body[:last]); err != nil {
+			return
+		}
+		if err := rc.Flush(); err != nil {
+			return
+		}
+		s.release(&rec)
+		body = body[last:]
+	}
 	w.Write(body)
 }
 
@@ -173,23 +219,13 @@ func (s *Server) guard(r *http.Request, start time.Time, id string, rec *record)
 			return
 		}
 		body, fault = nil, &execute.Error{Code: execute.Internal}
-		var pcs [32]uintptr
-		frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs[:])])
-		var at []string
-		for {
-			f, more := frames.Next()
-			at = append(at, f.Function+":"+strconv.Itoa(f.Line))
-			if !more {
-				break
-			}
-		}
-		s.log.Error("panic", "request_id", id, "stack", at)
+		s.log.Error("panic", "request_id", id, "stack", execute.PanicLocations())
 	}()
-	return s.handle(r, start, rec)
+	return s.handle(r, start, id, rec)
 }
 
 // handle follows the lifecycle of SPEC §6.
-func (s *Server) handle(r *http.Request, start time.Time, rec *record) ([]byte, *execute.Error) {
+func (s *Server) handle(r *http.Request, start time.Time, id string, rec *record) ([]byte, *execute.Error) {
 	if !s.trustedOrigin(r) {
 		return nil, &execute.Error{Code: forbidden}
 	}
@@ -222,13 +258,16 @@ func (s *Server) handle(r *http.Request, start time.Time, rec *record) ([]byte, 
 	}
 	select {
 	case s.slots <- struct{}{}:
-		defer func() { <-s.slots }()
+		rec.slot = true
 	default:
 		return nil, &execute.Error{Code: overloaded}
 	}
 	ctx, cancel := context.WithDeadline(r.Context(), start.Add(op.Timeout))
 	defer cancel()
 	rec.result, fault = execute.Run(ctx, s.cfg, op, values)
+	if rec.result.Panic != nil {
+		s.log.Error("panic", "request_id", id, "stack", rec.result.Panic)
+	}
 	return rec.result.Body, fault
 }
 

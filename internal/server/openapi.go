@@ -126,7 +126,7 @@ func OpenAPI(c *config.Config) ([]byte, error) {
 	if err := dec.Decode(&plain); err != nil {
 		return nil, err
 	}
-	if execute.Leaks(c, plain, compact) {
+	if leak, _ := execute.Leaks(c, plain, compact, func() error { return nil }); leak {
 		return nil, errors.New("the OpenAPI document would contain the value of a secret_env variable")
 	}
 	var out bytes.Buffer

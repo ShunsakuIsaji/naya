@@ -54,7 +54,8 @@ type Config struct {
 	MaxConcurrency int
 	Operations     []*Operation
 
-	file string
+	file    string
+	secrets []string // texts that must not be disclosed, set by ResolveEnv
 }
 
 type Operation struct {
@@ -306,7 +307,11 @@ func (d *decoder) operation(n *yaml.Node, path string) *Operation {
 			d.errorf(f["input"], child(in+".properties", p.Name), "is not used by any placeholder")
 		}
 	}
-	d.checkEnum(f["input"], in, o.Input)
+	d.checkValues(f["input"], in, o.Input)
+	d.checkRanges(f["input"], in, o.Input)
+	if o.Output != nil {
+		d.checkRanges(f["output"], path+".output", o.Output)
+	}
 	o.Response = d.response(f["response"], path+".response", o.CLI != nil)
 	return o
 }
@@ -615,10 +620,9 @@ func (d *decoder) args(n *yaml.Node, path string, c *CLI, input *schema.Schema, 
 			if !leading {
 				continue
 			}
-			// A later placeholder can also lead if this one expands to "",
-			// which only strings can do.
+			// A later placeholder also leads if this one can expand to "".
 			s := input.Property(part.Var)
-			leading = s.HasType("string")
+			leading = s.HasType("string") && s.Validate("") == nil
 			if s.HasType("string") {
 				s.Forbid(`^-`)
 			} else if zero := json.Number("0"); s.HasType("integer") && (s.Minimum == nil || strings.HasPrefix(s.Minimum.String(), "-")) {

@@ -64,11 +64,19 @@ func (d *decoder) parse(data []byte) *yaml.Node {
 	return doc.Content[0]
 }
 
-// checkTree rejects duplicate keys, non-string keys, anchors and aliases.
+// expanded matches the places where {{name}} is replaced or, for literal,
+// deliberately kept (SPEC §7.1).
+var expanded = regexp.MustCompile(`^operations\[[0-9]+\]\.(cli\.args\[[0-9]+\](\.literal)?|http\.path|http\.query\..*)$`)
+
+// checkTree rejects duplicate keys, non-string keys, anchors, aliases and
+// placeholders that would not be expanded.
 func (d *decoder) checkTree(n *yaml.Node, path string) {
 	if n.Kind == yaml.AliasNode || n.Anchor != "" {
 		d.errorf(n, path, "anchors and aliases are not supported")
 		return
+	}
+	if n.Kind == yaml.ScalarNode && placeholder.MatchString(n.Value) && !expanded.MatchString(path) {
+		d.errorf(n, path, "placeholders are not expanded here")
 	}
 	if n.Kind != yaml.MappingNode {
 		for i, c := range n.Content {
@@ -91,6 +99,9 @@ func (d *decoder) checkTree(n *yaml.Node, path string) {
 			d.errorf(k, path, "duplicate key %q", k.Value)
 		}
 		seen[k.Value] = true
+		if placeholder.MatchString(k.Value) {
+			d.errorf(k, path, "keys must not contain placeholders")
+		}
 		d.checkTree(n.Content[i+1], child(path, k.Value))
 	}
 }

@@ -2,7 +2,6 @@ package config
 
 import (
 	"encoding/json"
-	"fmt"
 	"math"
 	"regexp"
 	"regexp/syntax"
@@ -278,13 +277,34 @@ func anchored(re *regexp.Regexp) bool {
 	return t.Sub[0].Op == syntax.OpBeginText && t.Sub[len(t.Sub)-1].Op == syntax.OpEndText
 }
 
-// checkEnum rejects enum values that the effective schema can never accept.
-func (d *decoder) checkEnum(n *yaml.Node, path string, s *schema.Schema) {
+// checkValues rejects enum and const values that the effective schema can
+// never accept.
+func (d *decoder) checkValues(n *yaml.Node, path string, s *schema.Schema) {
 	for _, p := range s.Properties {
+		at := child(child(path, "properties"), p.Name)
 		for i, v := range p.Schema.Enum {
 			if bad := p.Schema.Validate(v); bad != nil {
-				d.errorf(n, child(child(path, "properties"), p.Name), "enum value %s violates %q where it is used", fmt.Sprintf("#%d", i+1), bad.Rule)
+				d.errorf(n, at, "enum value #%d violates %q where it is used", i+1, bad.Rule)
 			}
 		}
+		if p.Schema.HasConst {
+			if bad := p.Schema.Validate(p.Schema.Const); bad != nil {
+				d.errorf(n, at, "const violates %q where it is used", bad.Rule)
+			}
+		}
+	}
+}
+
+// checkRanges rejects bounds that no value can satisfy, including bounds
+// raised because of where an input is used.
+func (d *decoder) checkRanges(n *yaml.Node, path string, s *schema.Schema) {
+	if k := s.EmptyRange(); k != "" {
+		d.errorf(n, path, "%s exceeds its maximum", k)
+	}
+	for _, p := range s.Properties {
+		d.checkRanges(n, child(child(path, "properties"), p.Name), p.Schema)
+	}
+	if s.Items != nil {
+		d.checkRanges(n, child(path, "items"), s.Items)
 	}
 }

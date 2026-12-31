@@ -5,6 +5,8 @@ package execute
 import (
 	"context"
 	"errors"
+	"runtime"
+	"strconv"
 
 	"github.com/ShunsakuIsaji/naya/internal/config"
 )
@@ -41,7 +43,11 @@ type Result struct {
 	OutputBytes    int    // size of the raw output that was read
 	ExitCode       *int
 	UpstreamStatus int
-	Stderr         []byte // head of stderr, only if the process failed
+	Stderr         []byte   // head of stderr, only if the process failed
+	Panic          []string // code locations, if processing panicked
+	// Done is closed once no work remains in the background. It is nil if
+	// none was started.
+	Done <-chan struct{}
 }
 
 // Run executes o once with validated values and processes the output.
@@ -74,7 +80,50 @@ func run(ctx context.Context, c *config.Config, o *config.Operation, values map[
 	if err != nil {
 		return nil, err
 	}
-	return process(ctx, c, o, raw)
+
+	// Single steps of the extraction and of the standard library cannot be
+	// interrupted, so they must not keep the caller past the deadline.
+	type outcome struct {
+		body  []byte
+		err   *Error
+		panic []string
+	}
+	result, done := make(chan outcome, 1), make(chan struct{})
+	res.Done = done
+	go func() {
+		defer close(done)
+		defer func() {
+			if recover() != nil {
+				result <- outcome{err: fail(Internal), panic: PanicLocations()}
+			}
+		}()
+		body, err := process(ctx, c, o, raw)
+		result <- outcome{body: body, err: err}
+	}()
+	select {
+	case r := <-result:
+		<-done // imminent; callers may rely on Done being closed
+		res.Panic = r.panic
+		return r.body, r.err
+	case <-ctx.Done():
+		return nil, fail(Internal) // replaced by Run
+	}
+}
+
+// PanicLocations describes where a panic happened. It must be called by the
+// deferred function that recovered. The panic value is not included because it
+// may contain anything.
+func PanicLocations() []string {
+	var pcs [32]uintptr
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(3, pcs[:])])
+	var at []string
+	for {
+		f, more := frames.Next()
+		at = append(at, f.Function+":"+strconv.Itoa(f.Line))
+		if !more {
+			return at
+		}
+	}
 }
 
 func interrupted(ctx context.Context) *Error {

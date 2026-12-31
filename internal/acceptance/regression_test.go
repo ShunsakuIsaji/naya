@@ -255,3 +255,27 @@ func TestOPS_ServesAfterLogReaderIsGone(t *testing.T) {
 		t.Error("naya exited")
 	}
 }
+
+// A client that waits for each answer uses one slot at a time, so it must never
+// be refused. The failure is a race, hence the number of requests.
+func TestOPS01_SlotIsFreeOnceTheAnswerArrives(t *testing.T) {
+	t.Parallel()
+	d := newDummy(t, "tool")
+	u := newUpstream(t, nil)
+	cfg := config(httpOp("get", "/get", u.URL, "/x", nil), cliOp("run", "/run", d.exe, A{}, d.env(M{"stdout": "{}"}), nil))
+	setPath(cfg, "server.max_concurrency", 1)
+	p := start(t, cfg, options{})
+	for target, n := range map[string]int{"/get": 1000, "/run": 200} {
+		refused := 0
+		for range n {
+			if r := p.get(t, target); r.status == 503 {
+				refused++
+			} else {
+				wantOK(t, r)
+			}
+		}
+		if refused > 0 {
+			t.Errorf("%s: %d of %d sequential requests were OVERLOADED, want 0", target, refused, n)
+		}
+	}
+}

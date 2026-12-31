@@ -5,12 +5,14 @@
 package schema
 
 import (
+	"cmp"
 	"encoding/json"
 	"math/big"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -39,6 +41,12 @@ type Schema struct {
 	// Not holds patterns that naya derives from where a value is expanded.
 	// They cannot be written in the configuration.
 	Not []*regexp.Regexp
+
+	// Derived from the fields above on first use; they must not change later.
+	once     sync.Once
+	min, max *number
+	scalars  map[any]bool // enum members by scalarKey
+	compound []any        // enum members that are arrays or objects
 }
 
 // Violation describes the first failed rule. It never carries the value.
@@ -72,34 +80,90 @@ func (s *Schema) Forbid(pattern string) {
 
 // Validate checks v, which must consist of nil, bool, string, json.Number,
 // []any and map[string]any.
-func (s *Schema) Validate(v any) *Violation { return s.validate(v, "") }
-
-func join(path, name string) string {
-	if path == "" {
-		return name
-	}
-	return path + "." + name
+func (s *Schema) Validate(v any) *Violation {
+	bad, _ := s.ValidateTick(v, func() error { return nil })
+	return bad
 }
 
-func (s *Schema) validate(v any, path string) *Violation {
-	fail := func(rule string) *Violation { return &Violation{Field: path, Rule: rule} }
+// ValidateTick is Validate for large values. It calls tick for every element
+// and gives up when tick returns an error.
+func (s *Schema) ValidateTick(v any, tick func() error) (*Violation, error) {
+	c := checker{tick: tick}
+	bad := c.check(s, v)
+	if c.err != nil {
+		return nil, c.err
+	}
+	return bad, nil
+}
+
+func (s *Schema) prepare() {
+	if s.Minimum != nil {
+		n := parseNumber(*s.Minimum)
+		s.min = &n
+	}
+	if s.Maximum != nil {
+		n := parseNumber(*s.Maximum)
+		s.max = &n
+	}
+	s.scalars = map[any]bool{}
+	for _, e := range s.Enum {
+		if k, ok := scalarKey(e); ok {
+			s.scalars[k] = true
+		} else {
+			s.compound = append(s.compound, e)
+		}
+	}
+}
+
+type checker struct {
+	tick func() error
+	err  error
+}
+
+// within prefixes a violation with the member it was found in. Paths are
+// built only for failures, as formatting one per element is costly.
+func within(name string, bad *Violation) *Violation {
+	if bad.Field == "" {
+		bad.Field = name
+	} else {
+		bad.Field = name + "." + bad.Field
+	}
+	return bad
+}
+
+func (c *checker) check(s *Schema, v any) *Violation {
+	fail := func(rule string) *Violation { return &Violation{Rule: rule} }
+	if c.err = c.tick(); c.err != nil {
+		return fail("")
+	}
+	s.once.Do(s.prepare)
+	var num number
+	if n, ok := v.(json.Number); ok {
+		num = parseNumber(n)
+		v = num
+	}
 	if !s.matchesType(v) {
 		return fail("type")
 	}
-	if s.HasConst && !Equal(v, s.Const) {
+	if s.HasConst && !equal(v, s.Const) {
 		return fail("const")
 	}
-	if s.Enum != nil && !slices.ContainsFunc(s.Enum, func(e any) bool { return Equal(v, e) }) {
-		return fail("enum")
+	if s.Enum != nil {
+		k, scalar := scalarKey(v)
+		if scalar && !s.scalars[k] || !scalar && !slices.ContainsFunc(s.compound, func(e any) bool { return equal(v, e) }) {
+			return fail("enum")
+		}
 	}
 	switch v := v.(type) {
 	case string:
-		n := utf8.RuneCountInString(v)
-		if s.MinLength != nil && n < *s.MinLength {
-			return fail("minLength")
-		}
-		if s.MaxLength != nil && n > *s.MaxLength {
-			return fail("maxLength")
+		if s.MinLength != nil || s.MaxLength != nil {
+			n := utf8.RuneCountInString(v)
+			if s.MinLength != nil && n < *s.MinLength {
+				return fail("minLength")
+			}
+			if s.MaxLength != nil && n > *s.MaxLength {
+				return fail("maxLength")
+			}
 		}
 		if s.Pattern != nil && !s.Pattern.MatchString(v) {
 			return fail("pattern")
@@ -109,11 +173,11 @@ func (s *Schema) validate(v any, path string) *Violation {
 				return fail("not")
 			}
 		}
-	case json.Number:
-		if s.Minimum != nil && rat(v).Cmp(rat(*s.Minimum)) < 0 {
+	case number:
+		if s.min != nil && num.cmp(*s.min) < 0 {
 			return fail("minimum")
 		}
-		if s.Maximum != nil && rat(v).Cmp(rat(*s.Maximum)) > 0 {
+		if s.max != nil && num.cmp(*s.max) > 0 {
 			return fail("maximum")
 		}
 	case []any:
@@ -125,15 +189,15 @@ func (s *Schema) validate(v any, path string) *Violation {
 		}
 		if s.Items != nil {
 			for i, e := range v {
-				if bad := s.Items.validate(e, join(path, strconv.Itoa(i))); bad != nil {
-					return bad
+				if bad := c.check(s.Items, e); bad != nil {
+					return within(strconv.Itoa(i), bad)
 				}
 			}
 		}
 	case map[string]any:
 		for _, name := range s.Required {
 			if _, ok := v[name]; !ok {
-				return &Violation{Field: join(path, name), Rule: "required"}
+				return &Violation{Field: name, Rule: "required"}
 			}
 		}
 		known := 0
@@ -143,8 +207,8 @@ func (s *Schema) validate(v any, path string) *Violation {
 				continue
 			}
 			known++
-			if bad := p.Schema.validate(e, join(path, p.Name)); bad != nil {
-				return bad
+			if bad := c.check(p.Schema, e); bad != nil {
+				return within(p.Name, bad)
 			}
 		}
 		if s.AdditionalProperties != nil && !*s.AdditionalProperties && known < len(v) {
@@ -166,46 +230,126 @@ func (s *Schema) matchesType(v any) bool {
 		return s.HasType("array")
 	case map[string]any:
 		return s.HasType("object")
-	case json.Number:
-		return s.HasType("number") || s.HasType("integer") && rat(v).IsInt()
+	case number:
+		return s.HasType("number") || s.HasType("integer") && v.isInt()
 	}
 	return false
 }
 
-// UsableNumber reports whether n can be compared exactly at bounded cost.
-// A few bytes such as 1e999999999 would otherwise expand to gigabytes.
+// EmptyRange names the lower bound that exceeds its upper bound, if any.
+func (s *Schema) EmptyRange() string {
+	switch {
+	case s.MinLength != nil && s.MaxLength != nil && *s.MinLength > *s.MaxLength:
+		return "minLength"
+	case s.MinItems != nil && s.MaxItems != nil && *s.MinItems > *s.MaxItems:
+		return "minItems"
+	case s.Minimum != nil && s.Maximum != nil && parseNumber(*s.Minimum).cmp(parseNumber(*s.Maximum)) > 0:
+		return "minimum"
+	}
+	return ""
+}
+
+// number is a parsed json.Number: an int64 where possible, else a rational.
+type number struct {
+	i int64
+	r *big.Rat // nil if i holds the value
+}
+
+func parseNumber(n json.Number) number {
+	if i, err := strconv.ParseInt(n.String(), 10, 64); err == nil {
+		return number{i: i}
+	}
+	r, ok := new(big.Rat).SetString(n.String())
+	if !ok {
+		return number{}
+	}
+	if r.IsInt() && r.Num().IsInt64() {
+		return number{i: r.Num().Int64()}
+	}
+	return number{r: r}
+}
+
+func (n number) isInt() bool { return n.r == nil || n.r.IsInt() }
+
+func (n number) rat() *big.Rat {
+	if n.r != nil {
+		return n.r
+	}
+	return new(big.Rat).SetInt64(n.i)
+}
+
+func (n number) cmp(m number) int {
+	if n.r == nil && m.r == nil {
+		return cmp.Compare(n.i, m.i)
+	}
+	return n.rat().Cmp(m.rat())
+}
+
+type nullKey struct{}
+type ratKey string
+
+// scalarKey maps equal scalars to equal map keys. It reports false for
+// arrays and objects.
+func scalarKey(v any) (any, bool) {
+	switch v := v.(type) {
+	case nil:
+		return nullKey{}, true
+	case bool, string:
+		return v, true
+	case json.Number:
+		return scalarKey(parseNumber(v))
+	case number:
+		if v.r == nil {
+			return v.i, true
+		}
+		return ratKey(v.r.RatString()), true
+	}
+	return nil, false
+}
+
+// UsableNumber reports whether n is a JSON number that can be compared
+// exactly at bounded cost. A few bytes such as 1e999999999 would otherwise
+// expand to gigabytes.
 func UsableNumber(n json.Number) bool {
 	s := n.String()
 	if len(s) > 1000 {
 		return false
 	}
-	if i := strings.IndexAny(s, "eE"); i >= 0 {
-		e, err := strconv.Atoi(s[i+1:])
-		if err != nil || e > 400 || e < -400 {
+	digits := func() bool {
+		i := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		s = s[i:]
+		return i > 0
+	}
+	s = strings.TrimPrefix(s, "-")
+	if rest, zero := strings.CutPrefix(s, "0"); zero {
+		s = rest
+	} else if !digits() {
+		return false
+	}
+	if rest, ok := strings.CutPrefix(s, "."); ok {
+		if s = rest; !digits() {
 			return false
 		}
 	}
-	_, ok := new(big.Rat).SetString(s)
-	return ok
-}
-
-func rat(n json.Number) *big.Rat {
-	r, ok := new(big.Rat).SetString(n.String())
-	if !ok {
-		return new(big.Rat)
+	if s == "" {
+		return true
 	}
-	return r
+	if s[0] != 'e' && s[0] != 'E' {
+		return false
+	}
+	e, err := strconv.Atoi(s[1:])
+	return err == nil && e <= 400 && e >= -400
 }
 
-// Equal compares two JSON values, treating numbers mathematically.
-func Equal(a, b any) bool {
+// equal compares two JSON values, treating numbers mathematically.
+func equal(a, b any) bool {
 	switch a := a.(type) {
-	case json.Number:
-		b, ok := b.(json.Number)
-		return ok && rat(a).Cmp(rat(b)) == 0
 	case []any:
 		b, ok := b.([]any)
-		return ok && slices.EqualFunc(a, b, Equal)
+		return ok && slices.EqualFunc(a, b, equal)
 	case map[string]any:
 		b, ok := b.(map[string]any)
 		if !ok || len(a) != len(b) {
@@ -213,17 +357,15 @@ func Equal(a, b any) bool {
 		}
 		for k, v := range a {
 			w, ok := b[k]
-			if !ok || !Equal(v, w) {
+			if !ok || !equal(v, w) {
 				return false
 			}
 		}
 		return true
 	}
-	switch b.(type) {
-	case json.Number, []any, map[string]any:
-		return false
-	}
-	return a == b
+	ka, _ := scalarKey(a)
+	kb, ok := scalarKey(b)
+	return ok && ka == kb
 }
 
 // JSON renders the schema, including derived constraints, for OpenAPI.

@@ -22,7 +22,8 @@ var errValue = errors.New("value cannot be represented")
 
 // process decodes, extracts, validates and serializes the raw output.
 func process(ctx context.Context, c *config.Config, o *config.Operation, raw []byte) ([]byte, *Error) {
-	in, err := decode(o, raw)
+	tick := ticker(ctx)
+	in, err := decode(o, raw, tick)
 	if err != nil {
 		return nil, fail(ExtractionFailed)
 	}
@@ -37,25 +38,37 @@ func process(ctx context.Context, c *config.Config, o *config.Operation, raw []b
 	if _, more := iter.Next(); more {
 		return nil, fail(ExtractionFailed)
 	}
-	out, err := normalize(first, 0)
+	out, err := normalize(first, 0, tick)
 	if err != nil {
 		return nil, fail(ExtractionFailed)
 	}
-	if o.Output.Validate(out) != nil {
+	if bad, err := o.Output.ValidateTick(out, tick); bad != nil || err != nil {
 		return nil, fail(InvalidOutput)
 	}
 	body, err := Marshal(out)
 	if err != nil {
 		return nil, fail(Internal)
 	}
-	if Leaks(c, out, body) {
+	if leak, err := Leaks(c, out, body, tick); leak || err != nil {
 		return nil, fail(InvalidOutput)
 	}
 	return body, nil
 }
 
-func decode(o *config.Operation, raw []byte) (any, error) {
-	if len(raw) == 0 && o.CLI != nil {
+// ticker returns a function that reports, at a low cost per call, whether ctx
+// has ended.
+func ticker(ctx context.Context) func() error {
+	n := 0
+	return func() error {
+		if n++; n%1024 == 0 {
+			return ctx.Err()
+		}
+		return nil
+	}
+}
+
+func decode(o *config.Operation, raw []byte, tick func() error) (any, error) {
+	if len(raw) == 0 {
 		if o.Response.EmptyAsNull {
 			return nil, nil
 		}
@@ -77,12 +90,41 @@ func decode(o *config.Operation, raw []byte) (any, error) {
 	if _, err := dec.Token(); err != io.EOF {
 		return nil, errValue
 	}
-	return normalize(v, 0)
+	return v, checkNumbers(v, tick)
+}
+
+// checkNumbers rejects numbers that are too costly to compute with.
+func checkNumbers(v any, tick func() error) error {
+	if err := tick(); err != nil {
+		return err
+	}
+	switch v := v.(type) {
+	case json.Number:
+		if !schema.UsableNumber(v) {
+			return errValue
+		}
+	case []any:
+		for _, e := range v {
+			if err := checkNumbers(e, tick); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for _, e := range v {
+			if err := checkNumbers(e, tick); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // normalize copies v using only the types schema.Validate expects. It must
 // not modify v, which can share constants with the compiled expression.
-func normalize(v any, depth int) (any, error) {
+func normalize(v any, depth int, tick func() error) (any, error) {
+	if err := tick(); err != nil {
+		return nil, err
+	}
 	if depth > maxDepth {
 		return nil, errValue
 	}
@@ -99,7 +141,7 @@ func normalize(v any, depth int) (any, error) {
 		out := make([]any, len(v))
 		for i, e := range v {
 			var err error
-			if out[i], err = normalize(e, depth+1); err != nil {
+			if out[i], err = normalize(e, depth+1, tick); err != nil {
 				return nil, err
 			}
 		}
@@ -110,7 +152,7 @@ func normalize(v any, depth int) (any, error) {
 			if !utf8.ValidString(k) {
 				return nil, errValue
 			}
-			x, err := normalize(e, depth+1)
+			x, err := normalize(e, depth+1, tick)
 			if err != nil {
 				return nil, err
 			}
@@ -154,29 +196,38 @@ func Marshal(v any) ([]byte, error) {
 }
 
 // Leaks reports whether a managed secret appears verbatim in any string, key
-// or number of v, or in its encoded form.
-func Leaks(c *config.Config, v any, encoded []byte) bool {
-	return c.ContainsSecret(string(encoded)) || leaks(c, v)
+// or number of v, or in its encoded form. It stops when tick fails.
+func Leaks(c *config.Config, v any, encoded []byte, tick func() error) (bool, error) {
+	if c.ContainsSecret(string(encoded)) {
+		return true, nil
+	}
+	return leaks(c, v, tick)
 }
 
-func leaks(c *config.Config, v any) bool {
+func leaks(c *config.Config, v any, tick func() error) (bool, error) {
+	if err := tick(); err != nil {
+		return false, err
+	}
 	switch v := v.(type) {
 	case string:
-		return c.ContainsSecret(v)
+		return c.ContainsSecret(v), nil
 	case json.Number:
-		return c.ContainsSecret(v.String())
+		return c.ContainsSecret(v.String()), nil
 	case []any:
 		for _, e := range v {
-			if leaks(c, e) {
-				return true
+			if leak, err := leaks(c, e, tick); leak || err != nil {
+				return leak, err
 			}
 		}
 	case map[string]any:
 		for k, e := range v {
-			if c.ContainsSecret(k) || leaks(c, e) {
-				return true
+			if c.ContainsSecret(k) {
+				return true, nil
+			}
+			if leak, err := leaks(c, e, tick); leak || err != nil {
+				return leak, err
 			}
 		}
 	}
-	return false
+	return false, nil
 }
