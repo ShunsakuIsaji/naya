@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -25,6 +26,9 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 	}
 	secret := func(where string, s *Secret, min int, header bool) {
 		v, _ := lookup(s.Env)
+		if len(strings.TrimSpace(v)) >= minSecretLen {
+			c.addSecret(v) // even if refused below, so that no error shows it
+		}
 		switch {
 		case v == "":
 			fail("%s: environment variable %s is not set", where, s.Env)
@@ -34,9 +38,6 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 			fail("%s: the value of %s is too short (at least %d bytes without surrounding spaces)", where, s.Env, min)
 		case header && (controlChars.MatchString(v) || strings.TrimSpace(v) != v):
 			fail("%s: the value of %s cannot be sent as an HTTP header (control characters or surrounding spaces)", where, s.Env)
-			c.addSecret(v) // known, so that no error shows it
-		default:
-			c.addSecret(v)
 		}
 		s.Value = v
 	}
@@ -96,7 +97,7 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 	// The configuration may repeat a secret, for example in a path. This is
 	// checked last because an error can precede the secret it shows.
 	for i, err := range errs {
-		if c.ContainsSecret(err.Error()) {
+		if c.showsSecret(err.Error()) {
 			errs[i] = errors.New("an error message is withheld because the configuration contains the value of a secret_env variable")
 		}
 	}
@@ -110,6 +111,17 @@ func (c *Config) addSecret(v string) {
 	if t := strings.TrimSpace(v); t != v && len(t) >= minSecretLen {
 		c.secrets = append(c.secrets, t)
 	}
+}
+
+// showsSecret is ContainsSecret for a message that may quote values with %q.
+func (c *Config) showsSecret(msg string) bool {
+	for _, x := range c.secrets {
+		q := strconv.Quote(x)
+		if strings.Contains(msg, q[1:len(q)-1]) {
+			return true
+		}
+	}
+	return c.ContainsSecret(msg)
 }
 
 // ContainsSecret reports whether s contains a managed secret verbatim.

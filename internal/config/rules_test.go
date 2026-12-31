@@ -2,11 +2,14 @@ package config_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ShunsakuIsaji/naya/internal/config"
 )
 
 const (
@@ -368,6 +371,61 @@ func TestErrorsDoNotShowSecrets(t *testing.T) {
 			}
 		})
 	}
+	t.Run("too short for a token", func(t *testing.T) {
+		text := strings.Replace(cliText, "auth: none", "auth: {bearer: {secret_env: KEY}}", 1)
+		cfg, err := parseText(strings.Replace(text, "command: tool", "command: /none/"+secret, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = cfg.ResolveEnv(func(k string) (string, bool) { return secret, k == "KEY" })
+		if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "KEY") {
+			t.Errorf("want an error that names KEY without its value: %v", err)
+		}
+	})
+	t.Run("quoted in the message", func(t *testing.T) {
+		text := strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1)
+		cfg, err := parseText(strings.Replace(text, "command: tool", `command: '/none/super"sec\ret-1'`, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = cfg.ResolveEnv(func(k string) (string, bool) { return `super"sec\ret-1`, k == "KEY" })
+		if err == nil || strings.Contains(err.Error(), "ret-1") {
+			t.Errorf("the error shows the secret: %v", err)
+		}
+	})
+	t.Run("several errors", func(t *testing.T) {
+		text := strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: /none/"+secret, 1)
+		op := text[strings.Index(text, "  - id: op"):]
+		for _, id := range []string{"second", "third"} {
+			text += strings.NewReplacer("id: op", "id: "+id, `"/op"`, `"/`+id+`"`).Replace(op)
+		}
+		cfg, err := parseText(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = cfg.ResolveEnv(func(k string) (string, bool) { return secret, k == "KEY" })
+		var list config.Errors
+		if !errors.As(err, &list) || len(list) != 3 {
+			t.Fatalf("want three errors: %v", err)
+		}
+		for _, e := range list {
+			if strings.Contains(e.Error(), secret) || !strings.Contains(e.Error(), "withheld") {
+				t.Errorf("want a note that the message is withheld: %v", e)
+			}
+		}
+	})
+	// SPEC §10.3: values below 8 bytes are refused but not searched for, or
+	// a single letter would hide every error.
+	t.Run("very short secret", func(t *testing.T) {
+		cfg, err := parseText(strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: /none/tool", 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = cfg.ResolveEnv(func(k string) (string, bool) { return "o", k == "KEY" })
+		if err == nil || !strings.Contains(err.Error(), "/none/tool") || !strings.Contains(err.Error(), "KEY") {
+			t.Errorf("want readable errors: %v", err)
+		}
+	})
 	t.Run("unsendable header secret", func(t *testing.T) {
 		text := strings.Replace(webText, "credentials: none", "credentials: {bearer: {secret_env: KEY}}", 1)
 		second := cliText[strings.Index(cliText, "  - id: op"):]
