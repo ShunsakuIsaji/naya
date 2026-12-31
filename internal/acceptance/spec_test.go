@@ -438,6 +438,7 @@ func TestSEC07_ConnectionProblemsHaveFixedWords(t *testing.T) {
 	cfg := baseHTTP()
 	setPath(cfg, "operations.0.http.base_url", newUpstream(t, nil).URL)
 	p := start(t, cfg, options{wrap: []string{"/bin/sh", "-c", `ulimit -n 24; exec "$@"`, "sh"}})
+	p.startup(t) // naya listens slightly before it logs that it does
 	before := len(p.logLines(t))
 	var conns []net.Conn
 	defer func() {

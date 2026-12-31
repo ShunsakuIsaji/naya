@@ -110,7 +110,7 @@ func TestYAMLRules(t *testing.T) {
 		{"enum date", webText, out, "output: {type: string, enum: [2024-01-01]}", false},
 		{"enum quoted date", webText, out, `output: {type: string, enum: ["2024-01-01"]}`, true},
 		{"const date", webText, out, "output: {type: string, const: 2024-01-01}", false},
-		{"texts that look like numbers", cliText, `["{{v}}"]`, `["{{v}}", 0b3f9e1, 0b12, 0bff, -0b2, 0o89, 0xZZ, 0b_, 0x_, ._, .__, ._1, .1_, .0_e0, 1.2.3, 10.0.0.1, 1e, 1e3f]`, true},
+		{"texts that look like numbers", cliText, `["{{v}}"]`, `["{{v}}", 0b3f9e1, 0b12, 0bff, -0b2, 0o89, 0xZZ, 0b_, 0x_, ._, .__, ._1, .1_, .0_e0, _1e400, ._1e400, 0x1p9999, yes, no, on, off, 1.2.3, 10.0.0.1, 1e, 1e3f]`, true},
 		{"argument long hexadecimal", cliText, `["{{v}}"]`, `["{{v}}", 0x` + strings.Repeat("f", 24) + `]`, false},
 		{"argument long binary", cliText, `["{{v}}"]`, `["{{v}}", 0b` + strings.Repeat("1", 80) + `]`, false},
 		{"argument long octal", cliText, `["{{v}}"]`, `["{{v}}", 0o` + strings.Repeat("7", 40) + `]`, false},
@@ -323,4 +323,22 @@ func TestNameAndAddressRules(t *testing.T) {
 			t.Run(r.value, func(t *testing.T) { check(t, cliText, "command: tool", fmt.Sprintf("command: %q", r.value), r.ok) })
 		}
 	})
+}
+
+// TestNumberNotations is SPEC §3.4: how unquoted numbers are read.
+func TestNumberNotations(t *testing.T) {
+	for text, want := range map[string]string{
+		"0x1F": "31", "0o17": "15", "010": "8", "08": "8", "0b11": "3", "1_000": "1000", "10": "10", "1.5": "1.5", "1e3": "1e3",
+		"123456789012345678901234567890": "123456789012345678901234567890", "1e309": "1e309",
+	} {
+		t.Run(text, func(t *testing.T) {
+			c, err := parseText(strings.Replace(webText, "output: {type: string}", "output: {type: number, const: "+text+"}", 1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := fmt.Sprint(c.Operations[0].Output.Const); got != want {
+				t.Errorf("read as %s, want %s", got, want)
+			}
+		})
+	}
 }
