@@ -279,3 +279,121 @@ func TestOPS01_SlotIsFreeOnceTheAnswerArrives(t *testing.T) {
 		}
 	}
 }
+
+// SPEC §7.1 read strictly: "{{" outside {literal: ...} is refused in any shape
+// and at any place.
+func TestCFG08_AnyDoubleBraceIsRefused(t *testing.T) {
+	t.Parallel()
+	d := newDummy(t, "tool")
+	const web, child, in, out = "operations.0.", "operations.1.", "operations.0.input.properties.id", "operations.0.output"
+	base := func() M {
+		h := httpOp("get_item", "/items/{id}", deadBase, "/v1/{{id}}", idInput())
+		h["http"].(M)["headers"] = M{"X-Fixed": "fixed"}
+		h["http"].(M)["query"] = M{"q": "{{id}}"}
+		h["response"].(M)["extract"] = `{a: "id"}`
+		h["output"] = object(M{"a": M{"type": "string", "description": "d", "enum": A{"id"}}, "c": M{"type": "string", "const": "x"}, "p": M{"type": "string", "pattern": "^x$"}})
+		env := d.env(nil)
+		env["EXTRA"] = M{"value": "fixed"}
+		c := cliOp("run_item", "/run/{id}", d.exe, A{"--id={{id}}", M{"literal": "{{ .Names }}"}, "fixed"}, env, idInput())
+		return config(h, c)
+	}
+	var cases []badCase
+	for form, text := range map[string]string{"spaced": "{{ .Names }}", "unclosed": "{{", "dotted": "{{.id}}", "defined": "{{id}}"} {
+		add := func(name string, op int, break_ func(M)) {
+			cases = append(cases, badCase{name: name + "_" + form, base: base, op: op, break_: break_})
+		}
+		add("description", 0, set(web+"description", "Get "+text))
+		add("extract_string", 0, set(web+"response.extract", `{a: "`+text+`"}`))
+		add("input_description", 0, set(in+".description", text))
+		add("output_description", 0, set(out+".properties.a.description", text))
+		add("output_enum", 0, set(out+".properties.a.enum", A{"id", text}))
+		add("output_const", 0, set(out+".properties.c.const", text))
+		add("output_pattern", 0, set(out+".properties.p.pattern", "^["+text+"]$"))
+		add("output_property_name", 0, set(out+".properties."+strings.ReplaceAll(text, ".", "_"), M{"type": "string"}))
+		add("header_value", 0, set(web+"http.headers.X-Fixed", text))
+		add("header_name", 0, set(web+"http.headers.X-"+strings.ReplaceAll(text, ".", "_"), "x"))
+		add("base_url", 0, set(web+"http.base_url", "http://"+text))
+		add("query_name", 0, set(web+"http.query."+strings.ReplaceAll(text, ".", "_"), "x"))
+		add("route", 0, set(web+"route.path", "/items/{id}/"+text))
+		add("env_value", 1, set(child+"cli.env.EXTRA.value", text))
+		add("env_from", 1, set(child+"cli.env.EXTRA", M{"from_env": text}))
+		add("env_name", 1, set(child+"cli.env.A"+strings.ReplaceAll(text, ".", "_"), M{"value": "x"}))
+		if form != "defined" { // {{id}} is right in these places
+			add("args", 1, set(child+"cli.args.2", text))
+			add("query_value", 0, set(web+"http.query.q", "{{id}}"+text))
+			add("http_path", 0, set(web+"http.path", "/v1/{{id}}/"+text))
+		}
+	}
+	runBad(t, nil, cases)
+}
+
+func TestCFG13_SurroundingBlanksDoNotCount(t *testing.T) {
+	t.Parallel()
+	d := newDummy(t, "tool")
+	child := func() M {
+		c := baseCLI(d)()
+		setPath(c, "operations.0.cli.env.K", M{"secret_env": "KEY"})
+		return c
+	}
+	bearer := func() M {
+		c := baseHTTP()
+		setPath(c, "operations.0.http.credentials", M{"bearer": M{"secret_env": "KEY"}})
+		return c
+	}
+	server := func() M {
+		c := baseHTTP()
+		setPath(c, "server.auth", M{"bearer": M{"secret_env": "KEY"}})
+		return c
+	}
+	for _, c := range []struct {
+		name string
+		cfg  func() M
+		min  int
+	}{{"cli_env", child, 8}, {"http_bearer", bearer, 8}, {"server_auth", server, 16}} {
+		core := unique("Qx")[:c.min-1] // one byte short of the minimum
+		start(t, c.cfg(), options{env: map[string]string{"KEY": core + "z"}})
+		for name, v := range map[string]string{
+			"trailing_newlines": core + "\n\n\n", "leading_spaces": "   " + core, "both": " \t" + core + "\r\n",
+		} {
+			t.Run(c.name+"_"+name, func(t *testing.T) {
+				text, port := prepare(t, c.cfg())
+				out := refused(t, text, port, map[string]string{"KEY": v})
+				if !strings.Contains(out, "KEY") && !strings.Contains(out, "secret_env") {
+					t.Errorf("error does not name the variable: %s", out)
+				}
+				mustNotContain(t, "error output", out, core)
+			})
+		}
+	}
+}
+
+// In absolute form (RFC 9112 §3.2.2) the authority of the target replaces the
+// Host header, so it must pass the same check.
+func TestACC04_INP_AbsoluteFormTargets(t *testing.T) {
+	t.Parallel()
+	u := newUpstream(t, nil)
+	p := start(t, config(httpOp("get_item", "/items/{id}", u.URL, "/v1/{{id}}", idInput())), options{})
+	port := p.addr[strings.LastIndexByte(p.addr, ':'):]
+	self := "http://" + p.addr
+	for _, target := range []string{
+		"http://evil.example/items/a1", "http://evil.example" + port + "/items/a1", "http://127.0.0.1/items/a1", "http://127.0.0.1:1/items/a1",
+		"http://" + p.addr + "@evil.example/items/a1", "http://evil.example/openapi.json", "http://127.0.0.1.evil.example" + port + "/items/a1",
+	} {
+		t.Run(target, func(t *testing.T) { wantError(t, p.get(t, target), 403, "FORBIDDEN") })
+	}
+	for target, status := range map[string]int{
+		"/items/A1": 400, "/items/a%2Fb": 400, "/items/..": 400, "/items/a1?x=1": 400, "/items/a1?%zz": 400,
+		"//items/a1": 404, "/x/../items/a1": 404, "/items/a1/": 404, "/none": 404,
+	} {
+		t.Run("self"+target, func(t *testing.T) {
+			wantError(t, p.get(t, self+target), status, map[int]string{400: "INVALID_INPUT", 404: "OPERATION_NOT_FOUND"}[status])
+		})
+	}
+	if u.count() != 0 {
+		t.Fatalf("upstream received %d requests, want 0", u.count())
+	}
+	wantOK(t, p.get(t, self+"/items/a1"))
+	if got := u.last(t); u.count() != 1 || got.uri != "/v1/a1" || "http://"+got.host != u.URL {
+		t.Errorf("upstream received %d requests, last %s at %s", u.count(), got.uri, got.host)
+	}
+}

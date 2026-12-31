@@ -169,14 +169,20 @@ func TestSEC05_DebugStderr(t *testing.T) {
 		env["K"] = M{"secret_env": "KEY"}
 		return cliOp(id, "/"+id, d.exe, A{}, env, nil)
 	}
+	// The marker comes first, so recording any part of the text reveals it.
+	const mark = "context-of-leak "
+	leak := func(id string, offset int) M {
+		return op(id, M{"stderr": mark + strings.Repeat("y", offset-len(mark)), "stderr_env": "K"})
+	}
+	leaky := []string{"at_start", "across_4096", "ends_at_4096", "starts_at_4096", "after_4096", "far_after"}
 	cfg := func() M {
-		return config(op("clean", M{"stderr": plain}), op("leaky", M{"stderr": "context-of-leak ", "stderr_env": "K"}),
-			op("leaky_late", M{"stderr_bytes": 10_000, "stderr": "context-of-leak ", "stderr_env": "K"}))
+		return config(op("clean", M{"stderr": plain}), leak("at_start", len(mark)), leak("across_4096", 4096-len(secret)/2),
+			leak("ends_at_4096", 4096-len(secret)), leak("starts_at_4096", 4096), leak("after_4096", 5000), leak("far_after", 60_000))
 	}
 	for _, debug := range []bool{false, true} {
 		t.Run(fmt.Sprintf("debug_%v", debug), func(t *testing.T) {
 			p := start(t, cfg(), options{debug: debug, env: map[string]string{"KEY": secret}})
-			for _, id := range []string{"leaky", "leaky_late", "clean"} {
+			for _, id := range append(leaky, "clean") {
 				r := p.get(t, "/"+id)
 				e := wantError(t, r, 502, "EXECUTION_FAILED")
 				mustNotContain(t, "response", r.all(), secret, plain)
@@ -187,7 +193,7 @@ func TestSEC05_DebugStderr(t *testing.T) {
 			} else {
 				mustNotContain(t, "log without --debug", p.stderr.String(), plain)
 			}
-			mustNotContain(t, "log", p.stderr.String(), secret, "context-of-leak")
+			mustNotContain(t, "log", p.stderr.String(), secret, "context-of-leak", "yyyyyyyy")
 		})
 	}
 }

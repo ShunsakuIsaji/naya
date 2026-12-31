@@ -285,6 +285,24 @@ func TestINP07_NoRedirects(t *testing.T) {
 	}
 }
 
+// texts returns every string value inside v, without object keys.
+func texts(v any) []string {
+	var out []string
+	switch n := v.(type) {
+	case string:
+		out = append(out, n)
+	case M:
+		for _, e := range n {
+			out = append(out, texts(e)...)
+		}
+	case A:
+		for _, e := range n {
+			out = append(out, texts(e)...)
+		}
+	}
+	return out
+}
+
 func TestINP08_InvalidInputNamesItemAndRule(t *testing.T) {
 	t.Parallel()
 	w := newInputWorld(t)
@@ -309,7 +327,9 @@ func TestINP08_InvalidInputNamesItemAndRule(t *testing.T) {
 				if !strings.Contains(details, `"`+c.item+`"`) {
 					t.Errorf("details do not name %q: %s", c.item, details)
 				}
-				if !strings.Contains(details, c.rule) || len(details) <= len(c.item)+6 {
+				// The rule is a non-empty text besides the item name.
+				rules := slices.DeleteFunc(texts(e.Details), func(s string) bool { return s == c.item || strings.TrimSpace(s) == "" })
+				if len(rules) == 0 || !strings.Contains(strings.Join(rules, " "), c.rule) {
 					t.Errorf("details do not state the rule %q: %s", c.rule, details)
 				}
 				if c.value != "" {

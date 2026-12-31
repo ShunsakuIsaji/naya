@@ -29,8 +29,8 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 			fail("%s: environment variable %s is not set", where, s.Env)
 		case strings.TrimSpace(v) == "":
 			fail("%s: the value of %s is blank", where, s.Env)
-		case len(v) < min:
-			fail("%s: the value of %s is too short (at least %d bytes)", where, s.Env, min)
+		case len(strings.TrimSpace(v)) < min:
+			fail("%s: the value of %s is too short (at least %d bytes without surrounding spaces)", where, s.Env, min)
 		case header && (controlChars.MatchString(v) || strings.TrimSpace(v) != v):
 			fail("%s: the value of %s cannot be sent as an HTTP header (control characters or surrounding spaces)", where, s.Env)
 		default:

@@ -49,7 +49,25 @@ func New(cfg *config.Config, log *slog.Logger, debug bool) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Server{cfg: cfg, log: log, debug: debug, openapi: doc, slots: make(chan struct{}, cfg.MaxConcurrency)}, nil
+	s := &Server{cfg: cfg, log: log, debug: debug, openapi: doc, slots: make(chan struct{}, cfg.MaxConcurrency)}
+	if cfg.Loopback {
+		// Checked from the start, so that using s as a plain handler does not
+		// skip the check.
+		_, port, _ := net.SplitHostPort(cfg.Listen)
+		n, _ := strconv.Atoi(port)
+		s.allowHosts(n)
+	}
+	return s, nil
+}
+
+func (s *Server) allowHosts(port int) {
+	s.hosts = map[string]bool{}
+	for _, h := range []string{"127.0.0.1", "localhost", "[::1]"} {
+		s.hosts[h+":"+strconv.Itoa(port)] = true
+		if port == 80 { // clients omit the default port
+			s.hosts[h] = true
+		}
+	}
 }
 
 // Run listens and serves until ctx ends, then shuts down gracefully.
@@ -64,13 +82,7 @@ func (s *Server) Run(ctx context.Context) error {
 			ln.Close()
 			return errors.New("localhost does not resolve to a loopback address")
 		}
-		s.hosts = map[string]bool{}
-		for _, h := range []string{"127.0.0.1", "localhost", "[::1]"} {
-			s.hosts[h+":"+strconv.Itoa(addr.Port)] = true
-			if addr.Port == 80 { // clients omit the default port
-				s.hosts[h] = true
-			}
-		}
+		s.allowHosts(addr.Port) // differs from the configuration for port 0
 	}
 
 	base, kill := context.WithCancelCause(context.Background())
@@ -130,25 +142,30 @@ type record struct {
 	slot      bool // a concurrency slot is held
 }
 
-// release gives the slot back once nothing runs in the background any more.
-func (s *Server) release(rec *record) {
+// release gives the slot back once processing has ended, which can be after
+// the request was answered, and reports a panic in it.
+func (s *Server) release(id string, rec *record) {
 	if !rec.slot {
 		return
 	}
 	rec.slot = false
-	done := rec.result.Done
-	if done == nil {
+	p := rec.result.Processing
+	if p == nil {
 		<-s.slots
 		return
 	}
-	select {
-	case <-done:
+	finish := func() {
+		<-p.Done
+		if p.Panic != nil {
+			s.log.Error("panic", "request_id", id, "stack", p.Panic)
+		}
 		<-s.slots
+	}
+	select {
+	case <-p.Done:
+		finish()
 	default:
-		go func() {
-			<-done
-			<-s.slots
-		}()
+		go finish()
 	}
 }
 
@@ -164,7 +181,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var rec record
-	defer s.release(&rec)
+	defer s.release(id, &rec)
 	body, fault := s.guard(r, start, id, &rec)
 	s.logRequest(id, start, &rec, fault)
 
@@ -205,7 +222,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := rc.Flush(); err != nil {
 			return
 		}
-		s.release(&rec)
+		s.release(id, &rec)
 		body = body[last:]
 	}
 	w.Write(body)
@@ -221,11 +238,11 @@ func (s *Server) guard(r *http.Request, start time.Time, id string, rec *record)
 		body, fault = nil, &execute.Error{Code: execute.Internal}
 		s.log.Error("panic", "request_id", id, "stack", execute.PanicLocations())
 	}()
-	return s.handle(r, start, id, rec)
+	return s.handle(r, start, rec)
 }
 
 // handle follows the lifecycle of SPEC §6.
-func (s *Server) handle(r *http.Request, start time.Time, id string, rec *record) ([]byte, *execute.Error) {
+func (s *Server) handle(r *http.Request, start time.Time, rec *record) ([]byte, *execute.Error) {
 	if !s.trustedOrigin(r) {
 		return nil, &execute.Error{Code: forbidden}
 	}
@@ -265,9 +282,6 @@ func (s *Server) handle(r *http.Request, start time.Time, id string, rec *record
 	ctx, cancel := context.WithDeadline(r.Context(), start.Add(op.Timeout))
 	defer cancel()
 	rec.result, fault = execute.Run(ctx, s.cfg, op, values)
-	if rec.result.Panic != nil {
-		s.log.Error("panic", "request_id", id, "stack", rec.result.Panic)
-	}
 	return rec.result.Body, fault
 }
 

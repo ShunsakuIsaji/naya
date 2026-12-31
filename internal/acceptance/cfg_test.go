@@ -480,7 +480,9 @@ func TestCFG18_AmbientOperationsAreListed(t *testing.T) {
 		o["cli"].(M)["credentials"] = cred
 		return o
 	}
-	cfg := config(op("uses_ambient_a", "ambient"), op("uses_explicit", "explicit"), op("uses_ambient_b", "ambient"))
+	cfg := config(op("uses_ambient_a", "ambient"), op("uses_explicit", "explicit"), op("uses_ambient_b", "ambient"),
+		httpOp("uses_http", "/uses_http", deadBase, "/x", nil))
+	others := []string{"uses_explicit", "uses_http"}
 	ids := []string{"uses_ambient_a", "uses_ambient_b"}
 
 	code, out, errOut := runCLI(t, nil, "validate", "-c", writeConfig(t, toYAML(t, cfg)))
@@ -492,9 +494,11 @@ func TestCFG18_AmbientOperationsAreListed(t *testing.T) {
 			t.Errorf("validate output does not list %s:\n%s%s", id, out, errOut)
 		}
 	}
+	mustNotContain(t, "validate output", out+errOut, others...)
 	p := start(t, cfg, options{})
 	waitFor(t, 3*time.Second, "startup log lists ambient operations", func() bool {
 		log := p.stderr.String()
 		return strings.Contains(log, ids[0]) && strings.Contains(log, ids[1])
 	})
+	mustNotContain(t, "startup log", p.stderr.String(), others...)
 }

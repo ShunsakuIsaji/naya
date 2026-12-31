@@ -212,6 +212,30 @@ func TestRES08_TextFormat(t *testing.T) {
 	}
 }
 
+// The input is checked even if the result would not contain the bad text.
+func TestRES08_InvalidUTF8IsRejectedBeforeExtraction(t *testing.T) {
+	t.Parallel()
+	raw := map[string]string{"valid": "abc", "invalid": "ab\xff", "surrogate": "a\xed\xa0\x80", "overlong": "a\xc0\xaf"}
+	response := func() M { return M{"format": "text", "extract": "{n: length}"} }
+	d := newDummy(t, "tool")
+	var ops []M
+	for id, s := range raw {
+		op := cliOp(id, "/"+id, d.exe, A{}, d.env(M{"stdout_b64": base64.StdEncoding.EncodeToString([]byte(s))}), nil)
+		op["response"] = response()
+		ops = append(ops, op)
+	}
+	for kind, p := range map[string]*proc{
+		"cli": start(t, config(ops...), options{}), "http": scripted(t, raw, func(op M) { op["response"] = response() }),
+	} {
+		t.Run(kind, func(t *testing.T) {
+			wantBody(t, p.get(t, "/valid"), `{"n":3}`)
+			for _, id := range []string{"invalid", "surrogate", "overlong"} {
+				wantError(t, p.get(t, "/"+id), 502, "EXTRACTION_FAILED")
+			}
+		})
+	}
+}
+
 func TestRES09_EndlessExtraction(t *testing.T) {
 	t.Parallel()
 	for name, expr := range map[string]string{

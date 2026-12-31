@@ -217,3 +217,95 @@ func TestSEC06_RES10_PanicBecomesInternalError(t *testing.T) {
 		})
 	}
 }
+
+// panickingContext panics with a secret when naya derives its deadline.
+type panickingContext struct {
+	context.Context
+	fired *int
+	value string
+}
+
+func (c panickingContext) Deadline() (time.Time, bool) {
+	*c.fired++
+	panic(c.value)
+}
+
+// TestSEC06_RES10_PanicInRequestHandling covers the goroutine that handles the
+// request, before and while it holds the execution slot. An escaping panic
+// fails the test because ServeHTTP is called directly.
+func TestSEC06_RES10_PanicInRequestHandling(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `{"ok":true}`) }))
+	defer up.Close()
+	const target = "/http/input-marker"
+	panicValue := "panic-marker " + testToken + " " + testUpstream
+	for _, c := range []struct {
+		name string
+		arm  func(o *config.Operation) (disarm func())
+		ctx  bool
+	}{
+		{name: "validation", arm: func(o *config.Operation) func() { v := o.Input; o.Input = nil; return func() { o.Input = v } }},
+		{name: "execution", arm: func(o *config.Operation) func() { v := o.HTTP; o.HTTP = nil; return func() { o.HTTP = v } }},
+		{name: "deadline", arm: func(*config.Operation) func() { return func() {} }, ctx: true},
+	} {
+		for _, debug := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s_debug_%v", c.name, debug), func(t *testing.T) {
+				cfg := panicConfig(t, fuzzListen, up.URL)
+				var log safeBuffer
+				s, err := server.New(cfg, slog.New(slog.NewJSONHandler(&log, nil)), debug)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fired := 0
+				get := func(target string, bad bool) *httptest.ResponseRecorder {
+					r := httptest.NewRequest("GET", target, nil)
+					r.Host = fuzzListen
+					r.Header.Set("Authorization", "Bearer "+testToken)
+					if bad && c.ctx {
+						r = r.WithContext(panickingContext{r.Context(), &fired, panicValue})
+					}
+					w := httptest.NewRecorder()
+					s.ServeHTTP(w, r)
+					return w
+				}
+				for i := range 3 {
+					disarm := c.arm(cfg.Operations[0])
+					w := get(target, true)
+					disarm()
+					if c.ctx && fired != i+1 {
+						t.Fatalf("the panic fired %d times, want %d", fired, i+1)
+					}
+					var e struct {
+						Error struct {
+							Code, Message string
+							RequestID     string `json:"request_id"`
+						}
+					}
+					if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil {
+						t.Fatalf("%v: %s", err, w.Body)
+					}
+					if w.Code != 500 || e.Error.Code != "INTERNAL_ERROR" || e.Error.Message == "" || e.Error.RequestID == "" ||
+						e.Error.RequestID != w.Header().Get("X-Request-Id") {
+						t.Errorf("status %d, headers %v, body %s; want 500 INTERNAL_ERROR", w.Code, w.Header(), w.Body)
+					}
+					for _, b := range []string{testToken, testUpstream, "panic-marker", "input-marker", "nil pointer"} {
+						if strings.Contains(w.Body.String()+fmt.Sprint(w.Header()), b) {
+							t.Errorf("response contains %q: %s", b, w.Body)
+						}
+						if strings.Contains(log.String(), b) {
+							t.Errorf("log contains %q:\n%s", b, log.String())
+						}
+					}
+					if !strings.Contains(log.String(), e.Error.RequestID) || !strings.Contains(log.String(), "INTERNAL_ERROR") {
+						t.Errorf("log does not record the failure:\n%s", log.String())
+					}
+					// The only slot must be free again for both operations.
+					for _, next := range []string{target, "/cli/a"} {
+						if w := get(next, false); w.Code != 200 {
+							t.Errorf("%s after a panic = %d %s, want 200", next, w.Code, w.Body)
+						}
+					}
+				}
+			})
+		}
+	}
+}

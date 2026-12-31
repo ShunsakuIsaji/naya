@@ -2,14 +2,18 @@ package server_test
 
 import (
 	"bufio"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +24,7 @@ import (
 	"github.com/itchyny/gojq"
 
 	"github.com/ShunsakuIsaji/naya/internal/config"
+	"github.com/ShunsakuIsaji/naya/internal/schema"
 	"github.com/ShunsakuIsaji/naya/internal/server"
 )
 
@@ -54,8 +59,29 @@ func (r *recorder) take() []string {
 	return u
 }
 
-func inputServer(tb testing.TB) (*server.Server, *recorder) {
+// listening signals the log record that Run writes once it accepts requests.
+type listening struct {
+	once  sync.Once
+	ready chan struct{}
+}
+
+func (l *listening) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), "listening") {
+		l.once.Do(func() { close(l.ready) })
+	}
+	return len(p), nil
+}
+
+// inputServer returns a running server and its address. It has to run because
+// the Host check of SPEC §10.2 needs the port that is really in use.
+func inputServer(tb testing.TB) (*server.Server, *recorder, string) {
 	up := newRecorder(tb)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
 	c, err := config.Parse("naya.yaml", []byte(fmt.Sprintf(`
 version: "1"
 server: {auth: none, listen: %q}
@@ -83,18 +109,28 @@ operations:
       credentials: none
     response: {format: json, extract: "."}
     output: {type: object, additionalProperties: true, properties: {}}
-`, fuzzListen, up.URL)))
+`, addr, up.URL)))
 	if err != nil {
 		tb.Fatal(err)
 	}
 	if err := c.ResolveEnv(func(string) (string, bool) { return "", false }); err != nil {
 		tb.Fatal(err)
 	}
-	s, err := server.New(c, slog.New(slog.NewJSONHandler(io.Discard, nil)), false)
+	log := &listening{ready: make(chan struct{})}
+	s, err := server.New(c, slog.New(slog.NewJSONHandler(log, nil)), false)
 	if err != nil {
 		tb.Fatal(err)
 	}
-	return s, up
+	ctx, stop := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	tb.Cleanup(func() { stop(); <-done })
+	select {
+	case <-log.ready:
+	case <-time.After(10 * time.Second):
+		tb.Fatal("the server did not start")
+	}
+	return s, up, addr
 }
 
 // The oracle below restates SPEC §4 and §5 without using naya's code.
@@ -164,11 +200,11 @@ func escapeAll(s string) string {
 
 // serve parses a raw request target exactly as the HTTP server would. ok is
 // false if the target is not even an HTTP request.
-func serve(s http.Handler, target string) (*httptest.ResponseRecorder, bool) {
-	if strings.ContainsAny(target, " \r\n") || !strings.HasPrefix(target, "/") {
+func serve(s http.Handler, addr, target string) (*httptest.ResponseRecorder, bool) {
+	if target == "" || strings.ContainsAny(target, " \r\n") {
 		return nil, false
 	}
-	r, err := http.ReadRequest(bufio.NewReader(strings.NewReader("GET " + target + " HTTP/1.1\r\nHost: " + fuzzListen + "\r\n\r\n")))
+	r, err := http.ReadRequest(bufio.NewReader(strings.NewReader("GET " + target + " HTTP/1.1\r\nHost: " + addr + "\r\n\r\n")))
 	if err != nil {
 		return nil, false
 	}
@@ -191,11 +227,11 @@ func FuzzInputValues(f *testing.F) {
 	} {
 		f.Add(s[0], s[1], s[2], s[3])
 	}
-	s, up := inputServer(f)
+	s, up, addr := inputServer(f)
 	f.Fuzz(func(t *testing.T, id, q, n, flag string) {
 		up.take()
 		target := "/r/" + escapeAll(id) + "/end?q=" + escapeAll(q) + "&n=" + escapeAll(n) + "&flag=" + escapeAll(flag)
-		w, ok := serve(s, target)
+		w, ok := serve(s, addr, target)
 		if !ok {
 			t.Skip()
 		}
@@ -219,6 +255,18 @@ func FuzzInputValues(f *testing.F) {
 	})
 }
 
+var absoluteForm = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*://([^/?#]*)(.*)$`)
+
+// splitTarget separates the authority of an absolute-form target (RFC 9112
+// §3.2.2), without user information, from the rest.
+func splitTarget(target string) (authority, origin string) {
+	m := absoluteForm.FindStringSubmatch(target)
+	if m == nil {
+		return "", target
+	}
+	return m[1][strings.LastIndexByte(m[1], '@')+1:], m[2]
+}
+
 // FuzzRawTarget sends arbitrary request targets. Whatever reaches the upstream
 // must come from a request that a strict independent reading accepts.
 func FuzzRawTarget(f *testing.F) {
@@ -229,17 +277,28 @@ func FuzzRawTarget(f *testing.F) {
 		"/r/a%2Fb/end?" + good, "/r/%2e%2e/end?" + good, "/r/../end?" + good, "/r//end?" + good, "//r/a/end?" + good, "/r/a/end/?" + good,
 		"/r/%2541/end?" + good, "/r/a/end?q=a;b&n=1&flag=true", "/r/a/end?&" + good + "&", "/r/a/end?q=a=b&n=1&flag=true", "/r/a/end?q&n=1&flag=true",
 		"/r/a/end?q=a+b&n=1&flag=true", "/r/a/%65nd?" + good, "/openapi.json", "/openapi.json?x=1", "/", "/r/a/end?" + good + "#frag", "/r/a/end?q=b?&n=1&flag=true",
+		// Absolute form: the authority takes the place of the Host header.
+		"http://" + fuzzListen + "/r/a/end?" + good, "HTTP://" + fuzzListen + "/r/a/end?" + good + "&x=1", "http://localhost:8080/r/a%2Fb/end?" + good,
+		"http://evil.example/r/a/end?" + good, "http://evil.example:8080/r/a/end?" + good, "http://127.0.0.1/r/a/end?" + good, "http://[::1]:8080/r/a/end?" + good,
+		"http://" + fuzzListen + "@evil.example/r/a/end?" + good, "http://" + fuzzListen, "http://" + fuzzListen + "//r/a/end?" + good, "http:/r/a/end?" + good,
+		"http:r/a/end?" + good, "*", "r/a/end?" + good, "https://" + fuzzListen + "/openapi.json", "http://evil.example/openapi.json",
 	} {
 		f.Add(s)
 	}
-	s, up := inputServer(f)
+	s, up, addr := inputServer(f)
+	port := addr[strings.LastIndexByte(addr, ':')+1:]
 	f.Fuzz(func(t *testing.T, target string) {
 		up.take()
-		w, ok := serve(s, target)
+		target = strings.ReplaceAll(target, "8080", port) // the corpus needs a fixed port
+		w, ok := serve(s, addr, target)
 		if !ok {
 			t.Skip()
 		}
 		got := up.take()
+		authority, origin := splitTarget(target)
+		if authority != "" && w.Code == 200 && !slices.Contains([]string{addr, "localhost:" + port, "[::1]:" + port}, strings.ToLower(authority)) {
+			t.Fatalf("authority %q was served: %s", authority, w.Body)
+		}
 		if w.Code >= 300 && w.Code < 400 || w.Code >= 500 {
 			t.Fatalf("status %d: %s", w.Code, w.Body)
 		}
@@ -252,7 +311,7 @@ func FuzzRawTarget(f *testing.F) {
 		if len(got) != 1 || w.Code != 200 {
 			t.Fatalf("status %d, upstream saw %q", w.Code, got)
 		}
-		path, query, _ := strings.Cut(target, "?")
+		path, query, _ := strings.Cut(origin, "?")
 		segs := strings.Split(path, "/")
 		if len(segs) != 4 {
 			t.Fatalf("path with %d segments was executed: upstream saw %q", len(segs), got)
@@ -283,9 +342,43 @@ func FuzzRawTarget(f *testing.F) {
 	})
 }
 
+// usableValue guesses a value that the schema is likely to accept, so that
+// requests get past validation and reach the expansion.
+func usableValue(s *schema.Schema) string {
+	candidates := []any{"a", "b", "ab", "0", "A", "", json.Number("1"), json.Number("0"), json.Number("100"), true, false}
+	for _, v := range append(append([]any{}, s.Enum...), append(candidates, s.Const)...) {
+		if v != nil && s.Validate(v) == nil {
+			return fmt.Sprint(v)
+		}
+	}
+	return "a"
+}
+
+func fillRoute(o *config.Operation, values map[string]string) string {
+	inPath := map[string]bool{}
+	var b strings.Builder
+	for _, seg := range o.Route {
+		b.WriteString("/")
+		if seg.Var == "" {
+			b.WriteString(seg.Literal)
+			continue
+		}
+		inPath[seg.Var] = true
+		b.WriteString(escapeAll(values[seg.Var]))
+	}
+	sep := "?"
+	for _, p := range o.Input.Properties {
+		if !inPath[p.Name] {
+			b.WriteString(sep + p.Name + "=" + escapeAll(values[p.Name]))
+			sep = "&"
+		}
+	}
+	return b.String()
+}
+
 // FuzzConfigAndRequest checks that no configuration and request cause a panic.
-// Executors are replaced after parsing: a mutated configuration must never run
-// a real command or contact a real host.
+// A mutated configuration must never run a real command or contact a real host:
+// commands are only expanded, and HTTP operations go to a local server.
 func FuzzConfigAndRequest(f *testing.F) {
 	example, err := os.ReadFile("../../SPEC.md")
 	if err != nil {
@@ -307,9 +400,20 @@ operations:
 `
 	f.Add([]byte(small), "/a/b")
 	f.Add([]byte(strings.Replace(small, "enum: [a, b]", `maxLength: 3, pattern: "^(a|b)$"`, 1)), "/a/%62?y=1")
+	valid := []string{text, small,
+		strings.Replace(small, `path: "/{{x}}"`, `path: "/p/{{x}}/q", query: {k: "a{{x}}b{{x}}", h: "{{x}}{{x}}", f: "1"}, headers: {X-A: b}`, 1),
+		strings.Replace(small, `http: {method: GET, base_url: "https://h", path: "/{{x}}", credentials: none}`,
+			`cli: {command: "true", args: ["--a={{x}}{{x}}", {literal: "{{x}}"}, "{{x}}", "{{x}}-{{x}}"], credentials: ambient, env: {A: {value: b}}}`, 1),
+	}
 	for _, s := range []string{"", "null", "[]", "a", "version: \"1\"", "a: &a [*a]", "operations: [null]", "server: 1", "\x00", "? {a: b}\n: c", "<<: {a: 1}", "--- \n---\n",
 		"version: \"1\"\nserver: {auth: {bearer: null}}\noperations: [{http: null, cli: {args: [null, {literal: null}], env: {A: null}}, input: null, output: {items: null, enum: null}}]"} {
 		f.Add([]byte(s), "/")
+	}
+	for i, seed := range valid {
+		if _, err := config.Parse("naya.yaml", []byte(seed)); err != nil {
+			f.Fatalf("seed %d is refused: %v", i, err)
+		}
+		f.Add([]byte(seed), "/a/a?x=1")
 	}
 	up := newRecorder(f)
 	query, err := gojq.Parse(".")
@@ -341,9 +445,32 @@ operations:
 		c.AmbientOperations()
 		c.ResolveEnv(lookup) // an unresolvable command is not a panic
 		c.Listen, c.Loopback, c.Token = fuzzListen, true, nil
+		var filled []string
 		for _, o := range c.Operations {
-			o.CLI = nil
-			o.HTTP = &config.HTTP{BaseURL: up.URL, Path: []config.Segment{{Literal: "x"}}}
+			// Expansion is total, whatever the values are.
+			raw, usable := map[string]string{}, map[string]string{}
+			for _, p := range o.Input.Properties {
+				raw[p.Name] = target
+				usable[p.Name] = usableValue(p.Schema)
+			}
+			for _, values := range []map[string]string{raw, usable, {}} {
+				if o.CLI != nil {
+					for _, a := range o.CLI.Args {
+						a.Expand(values)
+					}
+				}
+				if o.HTTP != nil {
+					for _, q := range o.HTTP.Query {
+						q.Value.Expand(values)
+					}
+				}
+			}
+			filled = append(filled, fillRoute(o, usable))
+			if o.HTTP != nil {
+				o.HTTP.BaseURL = up.URL // path, query and headers stay as configured
+			} else {
+				o.CLI, o.HTTP = nil, &config.HTTP{BaseURL: up.URL, Path: []config.Segment{{Literal: "x"}}}
+			}
 			o.Response.Extract = identity
 			o.Timeout = 5 * time.Second
 		}
@@ -351,13 +478,13 @@ operations:
 		if err != nil {
 			return
 		}
-		targets := []string{target, "/openapi.json"}
+		targets := append(filled, target, "/openapi.json")
 		for _, o := range c.Operations {
 			targets = append(targets, o.RoutePath())
 		}
 		for _, target := range targets {
 			// naya answers a panic with 500, so that status is a failure here.
-			if w, ok := serve(s, target); ok && w.Code == 500 {
+			if w, ok := serve(s, fuzzListen, target); ok && w.Code == 500 {
 				t.Fatalf("%q: internal error: %s", target, w.Body)
 			}
 		}

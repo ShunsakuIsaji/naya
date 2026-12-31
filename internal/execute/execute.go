@@ -43,11 +43,15 @@ type Result struct {
 	OutputBytes    int    // size of the raw output that was read
 	ExitCode       *int
 	UpstreamStatus int
-	Stderr         []byte   // head of stderr, only if the process failed
-	Panic          []string // code locations, if processing panicked
-	// Done is closed once no work remains in the background. It is nil if
-	// none was started.
-	Done <-chan struct{}
+	Stderr         []byte // head of stderr, only if the process failed
+	// Processing is nil if the executor failed.
+	Processing *Processing
+}
+
+// Processing is the handling of the raw output, which can outlast Run.
+type Processing struct {
+	Done  chan struct{} // closed when it has ended
+	Panic []string      // code locations if it panicked; readable once Done is closed
 }
 
 // Run executes o once with validated values and processes the output.
@@ -84,17 +88,18 @@ func run(ctx context.Context, c *config.Config, o *config.Operation, values map[
 	// Single steps of the extraction and of the standard library cannot be
 	// interrupted, so they must not keep the caller past the deadline.
 	type outcome struct {
-		body  []byte
-		err   *Error
-		panic []string
+		body []byte
+		err  *Error
 	}
-	result, done := make(chan outcome, 1), make(chan struct{})
-	res.Done = done
+	result := make(chan outcome, 1)
+	p := &Processing{Done: make(chan struct{})}
+	res.Processing = p
 	go func() {
-		defer close(done)
+		defer close(p.Done)
 		defer func() {
 			if recover() != nil {
-				result <- outcome{err: fail(Internal), panic: PanicLocations()}
+				p.Panic = PanicLocations()
+				result <- outcome{err: fail(Internal)}
 			}
 		}()
 		body, err := process(ctx, c, o, raw)
@@ -102,8 +107,7 @@ func run(ctx context.Context, c *config.Config, o *config.Operation, values map[
 	}()
 	select {
 	case r := <-result:
-		<-done // imminent; callers may rely on Done being closed
-		res.Panic = r.panic
+		<-p.Done // imminent; callers may rely on Done being closed
 		return r.body, r.err
 	case <-ctx.Done():
 		return nil, fail(Internal) // replaced by Run
