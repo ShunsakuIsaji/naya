@@ -1,7 +1,7 @@
 # naya — 設計レビュー
 
 - 対象: README.md / SPEC.md (Draft v0.1) / ACCEPTANCE.md (Draft v0.1)、コミット `734e339`
-- 範囲: 設計と仕様のみ。実装はなく、既存の仕様ファイルは変更していない
+- 範囲: 設計と仕様のみ（指摘はv0.1に対するもの。v0.2への反映状況は§11）
 
 「**実測**」と付けた記述は、使い捨てコードで挙動を確認したもの（環境は[付録A](#付録a-実測した挙動)）。それ以外は仕様の読解と一般的な知識に基づく。
 
@@ -122,8 +122,9 @@ server:
 ```
 
 - `auth: none` は**loopbackで待ち受ける場合だけ**許可する。それ以外との組み合わせは起動エラーとする。
+- 省略するのは利用者からnayaへの認証だけである。nayaから外部への認証は、この設定に関係なく行う。
 - `auth` の値によらず、ブラウザ経由の要求を次の規則で拒否する。CORSヘッダーは返さない。
-  - `Host` が `127.0.0.1`、`localhost`、`[::1]` と待ち受けポートの組でなければ拒否する（DNSリバインディング対策）。
+  - `Host` が `127.0.0.1`、`localhost`、`[::1]` と待ち受けポートの組でなければ拒否する（loopbackで待ち受ける場合。DNSリバインディング対策）。
   - `Origin` がある要求と、`Sec-Fetch-Site` が `none` 以外の要求を拒否する（CSRF対策）。
   - 拒否は403 `FORBIDDEN` とし、Executorを起動しない。
 - `bearer` では静的トークン1つを定数時間で比較し、操作の特定より先に判定する。空や短すぎるトークンは起動エラーとする。
@@ -446,7 +447,7 @@ cli:
 |---|---|---|
 | `executor.type` と平坦な項目 | 型ごとに許す項目が異なり、CLIに `url` があるような誤りの検出が複雑になる | `http:` または `cli:` のどちらか1つを必須とする |
 | `response.schema` | 入力と名前が対称でなく、抽出方法と契約が混在する | `input` / `output` を契約、`response` を処理方法とする |
-| `prefix: "Bearer "` | 末尾の空白の付け忘れに気づけない | `auth: {bearer: {secret_env: X}}` を用意し、その他は `headers` で指定 |
+| `prefix: "Bearer "` | 末尾の空白の付け忘れに気づけない | `credentials: {bearer: {secret_env: X}}` を用意し、その他の認証ヘッダーも `credentials` で指定 |
 | 重複キー、アンカー | 意図しない上書きにつながる | 重複キーと複数文書はエラー |
 | `version: "1"` | 互換性の方針がない | 未知のバージョンは拒否。互換性を壊す変更でだけ上げる |
 
@@ -624,12 +625,10 @@ HTTPとCLIを分ける方針は正しい。ただし、共通の抽象は最小�
 - API形式はYAMLの `route` で定義する（M-1）。
 - 初期稼働はlocalhost・同一ユーザーとし、既存クレデンシャルを利用する（C-1）。依存は設定に明示する（M-3）。
 - MVPは読み取り専用とし、公開APIと上流HTTPはGETのみとする（M-1, M-8）。CLI操作の読み取り専用は管理者の宣言であり、nayaは検証しない。
+- loopbackに限り `server.auth: none` を認める。`Host` とブラウザ由来の検査は常に有効にする（C-2）。
+- 用語を分ける。利用者からnayaへの認証は `server.auth`、nayaから外部への認証は `credentials` とする。
 
-**管理者（プロジェクト側）の判断が必要なもの**
-
-1. localhostで `auth: none` を認めるか（C-2）。**推奨は認める**。ただし `Host` とブラウザ由来の検査は常に有効にする。
-
-**推奨手順**: 上の1点を決定 → SPECをv0.2に更新（C-1〜C-5、M-1〜M-11を反映）→ ACCEPTANCEを§8に沿って書き換え → 実装開始。
+以上を反映したSPECとACCEPTANCEのDraft v0.2を作成した。細部が本書の提案と異なる場合は、SPECを正とする。
 
 ---
 
@@ -694,7 +693,7 @@ operations:
       method: GET
       base_url: https://api.example.com
       path: /devices/{{device_id}}
-      auth:
+      credentials:
         bearer: {secret_env: DEVICE_API_TOKEN}
 
     response:

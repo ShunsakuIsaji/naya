@@ -14,7 +14,7 @@ AIエージェントが実世界のシステムを調査・操作するために
 
 - 実行内容がエージェントの判断に依存する
 - 入出力の形式が統一されない
-- 認証情報の管理が分散する
+- どの認証情報に依存しているかが見えにくい
 - 実行可能な操作の範囲を制御しにくい
 - 実行結果の解釈が曖昧になる
 
@@ -22,11 +22,12 @@ nayaは、ツールの実行とエージェントの意思決定を分離する�
 
 ## Design principles
 
-- **Contract-first** — コマンドではなくAPI契約を起点とする。
+- **Contract-first** — 入出力の形、失敗の区別、実行範囲を設定で宣言し、実行時に強制する。
 - **Declarative** — ツールの定義をYAMLで管理する。
-- **Deterministic execution** — 実行方法は設定によって決定され、LLMに依存しない。
+- **Deterministic execution** — 実行手順は設定で固定され、LLMに依存しない。
 - **Explicit boundaries** — 入力、実行範囲、出力を明示的に制約する。
-- **Secret isolation** — 外部サービスの認証情報を利用者から分離する。
+- **Secret non-disclosure** — 管理対象の認証情報を、応答、ログ、API定義に載せない。
+- **Explicit credentials** — 既存のクレデンシャルに依存する場合は、設定に明示する。
 - **Local-first** — ローカル環境での利用を基本とする。
 - **Small footprint** — Goによる単一バイナリとして動作する。
 
@@ -39,9 +40,9 @@ Human / AI Agent
        v
       naya
        |
-       +-- Input validation
        +-- Operation resolution
-       +-- Secret injection
+       +-- Input validation
+       +-- Credentials
        +-- Execution
        |     +-- HTTP executor
        |     +-- CLI executor
@@ -52,13 +53,26 @@ Human / AI Agent
  Structured response
 ```
 
+## Security model
+
+初期の想定は、localhostで、AIエージェントと同じユーザーとして動かすことである。
+
+この配置でのnayaは、操作を限定し結果を明確にする**ガードレール**であり、隔離の境界ではない。シェルを使えるエージェントは、nayaを通さずに `aws` を実行したり、`~/.aws` を読んだりできる。分離が必要な場合は、nayaを別のユーザーかコンテナで動かす。
+
+認証は2種類あり、互いに独立している。
+
+- `server.auth` — 利用者からnayaへの認証。localhostでは `none` を選べる。
+- `credentials` — nayaから外部APIやAWSなどへの認証。`server.auth: none` でも実行される。
+
+詳細は [SPEC.md](SPEC.md) を参照。
+
 ## Use cases
 
 - AWS CLIを利用したS3やDynamoDBのデータ取得
-- SSH経由でのリモートデバイスの状態確認
+- SSH経由でのリモートデバイスの状態確認（リモートコマンドは固定する）
 - Bearer認証を必要とする外部APIへのアクセス
 - IoT機器の障害調査
-- 既存の運用スクリプトのAPI化
+- 読み取り専用の運用スクリプトのAPI化
 
 ## Intended usage
 
@@ -66,6 +80,8 @@ Human / AI Agent
 naya validate -c naya.yaml
 naya serve -c naya.yaml
 ```
+
+MVPは読み取り専用の操作とGETのみに対応する。
 
 ## Non-goals
 
@@ -77,14 +93,17 @@ naya serve -c naya.yaml
 - データベースによる状態管理
 - GUIによる設定管理
 - 外部プロセスの完全なサンドボックス化
+- 同じユーザーで動くプロセスからの認証情報の隔離
 
 MCPへの対応は将来的なアダプターとして検討するが、初期実装の必須要件とはしない。
 
 ## Project status
 
-Design phase.
+Design phase. 仕様はレビューを反映したDraft v0.2で、実装は未着手である。
 
-The specification is subject to review before implementation.
+- [SPEC.md](SPEC.md) — 技術仕様
+- [ACCEPTANCE.md](ACCEPTANCE.md) — 受け入れ条件
+- [REVIEW.md](REVIEW.md) — v0.1に対する設計レビュー
 
 ## Name
 
