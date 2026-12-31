@@ -342,3 +342,53 @@ func TestNumberNotations(t *testing.T) {
 		})
 	}
 }
+
+// TestErrorsDoNotShowSecrets is SPEC §10.3 and §13: a configuration that
+// repeats a secret is refused without showing it.
+func TestErrorsDoNotShowSecrets(t *testing.T) {
+	const secret = "supersecret-1"
+	const base = `env: {A: {value: "1"}}`
+	for name, c := range map[string]struct{ env, command, value string }{
+		"path":              {"env: {A: {secret_env: KEY}}", "/none/" + secret + "/tool", secret},
+		"name":              {"env: {A: {secret_env: KEY}}", secret, secret},
+		"surrounding space": {"env: {A: {secret_env: KEY}}", "/none/" + secret + "/tool", secret + "\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			text := strings.Replace(strings.Replace(cliText, base, c.env, 1), "command: tool", "command: "+c.command, 1)
+			cfg, err := parseText(text)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = cfg.ResolveEnv(func(k string) (string, bool) { return c.value, k == "KEY" })
+			if err == nil {
+				t.Fatal("the missing command is accepted")
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("the error shows the secret: %v", err)
+			}
+		})
+	}
+	t.Run("unsendable header secret", func(t *testing.T) {
+		text := strings.Replace(webText, "credentials: none", "credentials: {bearer: {secret_env: KEY}}", 1)
+		second := cliText[strings.Index(cliText, "  - id: op"):]
+		second = strings.NewReplacer("id: op", "id: other", "/op", "/other", "command: tool", "command: /none/"+secret).Replace(second)
+		cfg, err := parseText(text + second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = cfg.ResolveEnv(func(k string) (string, bool) { return secret + " ", k == "KEY" })
+		if err == nil || strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "KEY") {
+			t.Errorf("want an error that names KEY without its value: %v", err)
+		}
+	})
+	t.Run("other errors stay readable", func(t *testing.T) {
+		cfg, err := parseText(strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: /none/tool", 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = cfg.ResolveEnv(func(k string) (string, bool) { return secret, k == "KEY" })
+		if err == nil || !strings.Contains(err.Error(), "/none/tool") {
+			t.Errorf("the error does not name the command: %v", err)
+		}
+	})
+}

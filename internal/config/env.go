@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"path/filepath"
@@ -33,6 +34,7 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 			fail("%s: the value of %s is too short (at least %d bytes without surrounding spaces)", where, s.Env, min)
 		case header && (controlChars.MatchString(v) || strings.TrimSpace(v) != v):
 			fail("%s: the value of %s cannot be sent as an HTTP header (control characters or surrounding spaces)", where, s.Env)
+			c.addSecret(v) // known, so that no error shows it
 		default:
 			c.addSecret(v)
 		}
@@ -90,6 +92,13 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 	}
 	if len(errs) == 0 {
 		return nil
+	}
+	// The configuration may repeat a secret, for example in a path. This is
+	// checked last because an error can precede the secret it shows.
+	for i, err := range errs {
+		if c.ContainsSecret(err.Error()) {
+			errs[i] = errors.New("an error message is withheld because the configuration contains the value of a secret_env variable")
+		}
 	}
 	return errs
 }
