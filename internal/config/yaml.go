@@ -7,6 +7,7 @@ import (
 	"io"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -108,13 +109,24 @@ func (d *decoder) checkTree(n *yaml.Node, path string) {
 	}
 }
 
-// yamlNumber matches everything YAML may read as a number.
-var yamlNumber = regexp.MustCompile(`^[-+]?(0b_*[01][01_]*|0o_*[0-7][0-7_]*|0x_*[0-9a-fA-F][0-9a-fA-F_]*|(\._*[0-9][0-9_]*|[0-9][0-9_]*(\.[0-9_]*)?)([eE][-+]?[0-9]+)?)$`)
+// tooLarge reports whether v is a number that the YAML library took for a
+// string only because it is out of range. It parses v like the library does.
+func tooLarge(v string) bool {
+	if v == "" || !strings.ContainsRune("+-.0123456789", rune(v[0])) || strings.ContainsAny(v, "pP") {
+		return false
+	}
+	if v[0] != '.' {
+		v = strings.ReplaceAll(v, "_", "")
+	}
+	_, ie := strconv.ParseInt(v, 0, 64)
+	_, fe := strconv.ParseFloat(v, 64)
+	return errors.Is(ie, strconv.ErrRange) || errors.Is(fe, strconv.ErrRange)
+}
 
-// tagNumber corrects the tag of unquoted, untagged (Style 0) numbers beyond a
-// float64, which the YAML library takes for strings.
+// tagNumber corrects the tag of unquoted, untagged (Style 0) numbers that are
+// out of range for the YAML library.
 func tagNumber(n *yaml.Node) {
-	if n.Kind == yaml.ScalarNode && n.Style == 0 && n.Tag == "!!str" && yamlNumber.MatchString(n.Value) {
+	if n.Kind == yaml.ScalarNode && n.Style == 0 && n.Tag == "!!str" && tooLarge(n.Value) {
 		n.Tag = "!!float"
 	}
 }

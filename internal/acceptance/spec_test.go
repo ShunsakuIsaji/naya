@@ -235,6 +235,8 @@ func TestRES02_DocumentRules(t *testing.T) {
 		"objects_10001":           {objects(10001), "{ok: true}", ""},
 		"result_10000":            {objects(9999), "{a: .}", `{"a":` + objects(9999) + `}`},
 		"result_10001":            {objects(10000), "{a: .}", ""},
+		"result_arrays_10000":     {strings.Repeat("[", 9999) + "1" + strings.Repeat("]", 9999), "{a: .}", `{"a":` + strings.Repeat("[", 9999) + "1" + strings.Repeat("]", 9999) + `}`},
+		"result_arrays_10001":     {arrays(10000), "{a: .}", ""},
 		"arrays_10000_with_value": {strings.Repeat("[", 10000) + "1" + strings.Repeat("]", 10000), "{ok: true}", `{"ok":true}`},
 		"integer_addition":        {`{"a":9007199254740993,"b":2}`, "{r: (.a + .b)}", `{"r":9007199254740995}`},
 		"integer_subtraction":     {`{"a":-9007199254740993,"b":2}`, "{r: (.a - .b)}", `{"r":-9007199254740995}`},
@@ -532,7 +534,15 @@ func TestSEC07_SecretInCommandPathIsNotLogged(t *testing.T) {
 	env := d.env(M{"stdout": "{}"})
 	env["K"] = M{"secret_env": "KEY"}
 	p := start(t, config(cliOp("run", "/run", exe, A{}, env, nil)), options{debug: true, env: map[string]string{"KEY": secret}})
-	p.startup(t)
+	// The operation is still listed, with something in place of the path.
+	record := p.startup(t)
+	if !slices.ContainsFunc(names(record), func(k string) bool {
+		commands, _ := record[k].(M)
+		shown, _ := commands["run"].(string)
+		return shown != "" && shown != "tool" && !filepath.IsAbs(shown)
+	}) {
+		t.Errorf("startup record %s does not show that the path is withheld", mustJSON(record))
+	}
 	wantOK(t, p.get(t, "/run"))
 	mustNotContain(t, "log", p.stderr.String()+p.stdout.String(), secret)
 }
