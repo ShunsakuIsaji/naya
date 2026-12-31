@@ -1,0 +1,103 @@
+version: "1"
+
+server:
+  listen: "127.0.0.1:8080"
+  auth: none                    # 利用者 → naya
+  max_concurrency: 8
+
+operations:
+  - id: get_device
+    description: Retrieve device information
+    route:
+      method: GET
+      path: /devices/{device_id}
+    read_only: true
+    timeout: 10s
+
+    input:
+      type: object
+      required: [device_id]
+      additionalProperties: false
+      properties:
+        device_id:
+          type: string
+          pattern: "^[a-zA-Z0-9_-]+$"
+          maxLength: 64
+
+    http:
+      method: GET
+      base_url: https://api.example.com
+      path: /devices/{{device_id}}
+      credentials:              # naya → 外部API
+        bearer: {secret_env: DEVICE_API_TOKEN}
+
+    response:
+      format: json
+      extract: ".data | {id, status}"
+
+    output:
+      type: object
+      required: [id, status]
+      additionalProperties: false
+      properties:
+        id: {type: string}
+        status: {type: string}
+
+  - id: list_device_logs
+    description: List log objects for a device (first page only)
+    route:
+      method: GET
+      path: /devices/{device_id}/logs
+    read_only: true
+    timeout: 15s
+
+    input:
+      type: object
+      required: [device_id]
+      additionalProperties: false
+      properties:
+        device_id:
+          type: string
+          pattern: "^[a-zA-Z0-9_-]+$"
+          maxLength: 64
+
+    cli:
+      command: aws
+      credentials: ambient      # 起動ユーザーの既存クレデンシャルに依存する
+      args:
+        - --profile
+        - naya-readonly
+        - s3api
+        - list-objects-v2
+        - --no-paginate
+        - --bucket
+        - example-device-logs
+        - --prefix
+        - "devices/{{device_id}}/"
+        - --output
+        - json
+      env:
+        AWS_REGION: {value: ap-northeast-1}
+
+    response:
+      format: json
+      extract: |
+        {items: (if .KeyCount == 0 then []
+                 else (.Contents | map({Key, LastModified})) end),
+         truncated: .IsTruncated}
+
+    output:
+      type: object
+      required: [items, truncated]
+      additionalProperties: false
+      properties:
+        truncated: {type: boolean}
+        items:
+          type: array
+          items:
+            type: object
+            required: [Key, LastModified]
+            additionalProperties: false
+            properties:
+              Key: {type: string}
+              LastModified: {type: string}

@@ -25,6 +25,8 @@ var keywordTypes = map[string][]string{
 	"minimum": {"integer", "number"}, "maximum": {"integer", "number"},
 }
 
+var jsonNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$`)
+
 var schemaTypes = []string{"object", "array", "string", "integer", "number", "boolean", "null"}
 
 func (d *decoder) schema(n *yaml.Node, path string) *schema.Schema {
@@ -199,6 +201,14 @@ func (d *decoder) jsonValue(n *yaml.Node, path string) (any, bool) {
 		}
 		return out, true
 	}
+	// Keep the written digits: YAML turns large integers into floats.
+	if num := json.Number(n.Value); (n.Tag == "!!int" || n.Tag == "!!float") && jsonNumber.MatchString(n.Value) {
+		if !schema.UsableNumber(num) {
+			d.errorf(n, path, "number is out of the supported range")
+			return nil, false
+		}
+		return num, true
+	}
 	switch n.Tag {
 	case "!!str":
 		return n.Value, true
@@ -250,7 +260,7 @@ func (d *decoder) checkInput(n *yaml.Node, path string, s *schema.Schema) {
 			if c.Enum == nil && c.MaxLength == nil {
 				d.errorf(n, at, "string input needs enum or maxLength")
 			}
-			c.Forbid(`[\x00-\x1f\x7f]`)
+			c.Forbid(`[\x00-\x1f\x7f-\x9f]`)
 		}
 	}
 }

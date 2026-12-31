@@ -8,8 +8,9 @@ import (
 )
 
 const (
-	// noHome must not exist, so that tools cannot find stored credentials.
-	noHome      = "/nonexistent"
+	// noHome must never exist, so that tools cannot find stored credentials.
+	// Not even root can create entries in /proc, so a tool cannot make it.
+	noHome      = "/proc/nonexistent"
 	defaultPath = "/usr/bin:/bin"
 )
 
@@ -18,26 +19,26 @@ const (
 func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 	var errs Errors
 	fail := func(format string, args ...any) {
-		errs = append(errs, fmt.Errorf(c.file+": "+format, args...))
+		errs = append(errs, fmt.Errorf("%s: %s", c.file, fmt.Sprintf(format, args...)))
 	}
-	secret := func(where string, s *Secret, min int) {
+	secret := func(where string, s *Secret, min int, header bool) {
 		v, _ := lookup(s.Env)
 		switch {
 		case v == "":
 			fail("%s: environment variable %s is not set", where, s.Env)
 		case len(v) < min:
 			fail("%s: the value of %s is too short (at least %d bytes)", where, s.Env, min)
-		case controlChars.MatchString(v):
-			fail("%s: the value of %s contains control characters", where, s.Env)
+		case header && (controlChars.MatchString(v) || strings.TrimSpace(v) != v):
+			fail("%s: the value of %s cannot be sent as an HTTP header (control characters or surrounding spaces)", where, s.Env)
 		}
 		s.Value = v
 	}
 	if c.Token != nil {
-		secret("server.auth", c.Token, minTokenLen)
+		secret("server.auth", c.Token, minTokenLen, true)
 	}
 	for _, o := range c.Operations {
 		if o.HTTP != nil && o.HTTP.Credential != nil {
-			secret(o.ID, o.HTTP.Credential, minSecretLen)
+			secret(o.ID, o.HTTP.Credential, minSecretLen, true)
 		}
 		if o.CLI == nil {
 			continue
@@ -63,7 +64,7 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 		for _, e := range cli.Env {
 			v := e.Value
 			if e.Secret != nil {
-				secret(o.ID, e.Secret, minSecretLen)
+				secret(o.ID, e.Secret, minSecretLen, false)
 				v = e.Secret.Value
 			} else if e.FromEnv != "" {
 				var ok bool
@@ -76,6 +77,8 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 			}
 			env[e.Name] = v
 		}
+		// Never nil: os/exec would then inherit the whole environment.
+		cli.Environ = []string{}
 		for _, k := range order {
 			cli.Environ = append(cli.Environ, k+"="+env[k])
 		}

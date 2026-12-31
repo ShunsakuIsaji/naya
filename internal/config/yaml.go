@@ -58,7 +58,7 @@ func (d *decoder) parse(data []byte) *yaml.Node {
 		d.errs = append(d.errs, fmt.Errorf("%s: %w", d.file, err))
 	}
 	d.checkTree(&doc, "")
-	if len(d.errs) > 0 {
+	if len(d.errs) > 0 || len(doc.Content) == 0 {
 		return nil
 	}
 	return doc.Content[0]

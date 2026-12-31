@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            echo "$files"
+            exit 1
+          fi
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: fuzz
+        run: |
+          found=0
+          packages=$(go list ./...)
+          for pkg in $packages; do
+            listed=$(go test -list '^Fuzz' "$pkg")
+            for name in $(grep '^Fuzz' <<< "$listed" || true); do
+              found=1
+              echo "== $pkg $name"
+              go test -run '^$' -fuzz "^$name\$" -fuzztime 30s "$pkg"
+            done
+          done
+          if [ "$found" = 0 ]; then
+            echo "no fuzz targets found"
+            exit 1
+          fi

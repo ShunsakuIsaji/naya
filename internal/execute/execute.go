@@ -1,0 +1,91 @@
+// Package execute runs one resolved operation and turns its output into a
+// checked response (SPEC §7, §8).
+package execute
+
+import (
+	"context"
+	"errors"
+
+	"github.com/ShunsakuIsaji/naya/internal/config"
+)
+
+// Failure codes of SPEC §9 that arise after the input has been accepted.
+const (
+	Internal            = "INTERNAL_ERROR"
+	UpstreamUnreachable = "UPSTREAM_UNREACHABLE"
+	UpstreamError       = "UPSTREAM_ERROR"
+	ExecutionFailed     = "EXECUTION_FAILED"
+	OutputLimitExceeded = "OUTPUT_LIMIT_EXCEEDED"
+	ExtractionFailed    = "EXTRACTION_FAILED"
+	InvalidOutput       = "INVALID_OUTPUT"
+	Timeout             = "EXECUTION_TIMEOUT"
+	Canceled            = "CANCELED" // logged only
+)
+
+// ErrShutdown is the cancellation cause when naya itself is stopping.
+var ErrShutdown = errors.New("shutting down")
+
+// Error is a classified failure. It deliberately has no room for the
+// underlying error, whose text may contain input or upstream data.
+type Error struct {
+	Code    string
+	Details map[string]any
+}
+
+func fail(code string) *Error { return &Error{Code: code} }
+
+// Result describes one execution. Everything but Body is also set on failure,
+// for logging.
+type Result struct {
+	Body           []byte // the response, valid only without an Error
+	OutputBytes    int    // size of the raw output that was read
+	ExitCode       *int
+	UpstreamStatus int
+	Stderr         []byte // head of stderr, only if the process failed
+}
+
+// Run executes o once with validated values and processes the output.
+func Run(ctx context.Context, c *config.Config, o *config.Operation, values map[string]string) (Result, *Error) {
+	var res Result
+	body, err := run(ctx, c, o, values, &res)
+	// Once the context ends, any other failure is just a consequence of it.
+	if e := interrupted(ctx); e != nil {
+		return res, e
+	}
+	if err != nil {
+		return res, err
+	}
+	res.Body = body
+	return res, nil
+}
+
+func run(ctx context.Context, c *config.Config, o *config.Operation, values map[string]string, res *Result) ([]byte, *Error) {
+	if ctx.Err() != nil {
+		return nil, fail(Internal) // replaced by Run
+	}
+	var raw []byte
+	var err *Error
+	if o.HTTP != nil {
+		raw, err = runHTTP(ctx, o.HTTP, o.Response.MaxBytes, values, res)
+	} else {
+		raw, err = runCLI(ctx, o.CLI, o.Response.MaxBytes, values, res)
+	}
+	res.OutputBytes = len(raw)
+	if err != nil {
+		return nil, err
+	}
+	return process(ctx, c, o, raw)
+}
+
+func interrupted(ctx context.Context) *Error {
+	switch err := ctx.Err(); {
+	case err == nil:
+		return nil
+	case errors.Is(err, context.DeadlineExceeded):
+		return fail(Timeout)
+	case errors.Is(context.Cause(ctx), ErrShutdown):
+		return fail(Internal)
+	default:
+		return fail(Canceled)
+	}
+}

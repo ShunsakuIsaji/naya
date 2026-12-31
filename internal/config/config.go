@@ -3,6 +3,7 @@ package config
 
 import (
 	"encoding/json"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -225,7 +226,7 @@ func (d *decoder) server(n *yaml.Node, c *Config) {
 		c.Listen, _ = d.str(v, "server.listen")
 	}
 	host, port, err := net.SplitHostPort(c.Listen)
-	if p, perr := strconv.Atoi(port); err != nil || perr != nil || p < 0 || p > 65535 {
+	if _, perr := strconv.ParseUint(port, 10, 16); err != nil || perr != nil {
 		d.errorf(n, "server.listen", "must be host:port")
 	}
 	ip := net.ParseIP(host)
@@ -234,7 +235,7 @@ func (d *decoder) server(n *yaml.Node, c *Config) {
 	}
 	c.Loopback = host == "localhost" || ip != nil && ip.IsLoopback()
 	if v := f["max_concurrency"]; v != nil {
-		c.MaxConcurrency, _ = d.integer(v, "server.max_concurrency", 1, 10000)
+		c.MaxConcurrency, _ = d.integer(v, "server.max_concurrency", 1, math.MaxInt32)
 	}
 	if !d.require(n, path, f, "auth") {
 		return
@@ -359,7 +360,7 @@ func (d *decoder) template(n *yaml.Node, path string, input *schema.Schema, used
 	if !ok {
 		return nil
 	}
-	d.noControl(n, path, src)
+	d.noNUL(n, path, src)
 	var t Template
 	lit := func(s string) {
 		if strings.Contains(s, "{{") {
@@ -372,6 +373,9 @@ func (d *decoder) template(n *yaml.Node, path string, input *schema.Schema, used
 	at := 0
 	for _, m := range placeholder.FindAllStringSubmatchIndex(src, -1) {
 		name := src[m[2]:m[3]]
+		if m[0] > at && src[m[0]-1] == '{' {
+			d.errorf(n, path, "ambiguous braces before {{%s}}", name)
+		}
 		lit(src[at:m[0]])
 		at = m[1]
 		if input.Property(name) == nil {
@@ -385,7 +389,7 @@ func (d *decoder) template(n *yaml.Node, path string, input *schema.Schema, used
 	return t
 }
 
-func (d *decoder) noControl(n *yaml.Node, path, s string) {
+func (d *decoder) noNUL(n *yaml.Node, path, s string) {
 	if strings.ContainsRune(s, 0) {
 		d.errorf(n, path, "must not contain NUL")
 	}
@@ -414,7 +418,7 @@ func (d *decoder) http(n *yaml.Node, path string, input *schema.Schema, used map
 	if base, ok := d.str(f["base_url"], path+".base_url"); ok {
 		u, err := url.Parse(base)
 		switch {
-		case err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Scheme+"://"+u.Host != base || strings.ContainsAny(base, "{}"):
+		case err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil || u.Scheme+"://"+u.Host != base || strings.ContainsAny(base, "{}") || !validPort(u):
 			d.errorf(f["base_url"], path+".base_url", "must be only a scheme, host and optional port")
 		case u.Scheme != "https" && u.Scheme != "http":
 			d.errorf(f["base_url"], path+".base_url", "scheme must be https")
@@ -466,6 +470,14 @@ func (d *decoder) http(n *yaml.Node, path string, input *schema.Schema, used map
 	}
 	d.httpCredentials(f["credentials"], path+".credentials", h)
 	return h
+}
+
+func validPort(u *url.URL) bool {
+	if u.Port() == "" {
+		return !strings.HasSuffix(u.Host, ":")
+	}
+	p, err := strconv.ParseUint(u.Port(), 10, 16)
+	return err == nil && p > 0
 }
 
 func (d *decoder) header(n *yaml.Node, path, name string) {
@@ -587,7 +599,7 @@ func (d *decoder) args(n *yaml.Node, path string, c *CLI, input *schema.Schema, 
 			f := d.fields(a, p, "literal")
 			if d.require(a, p, f, "literal") {
 				s, _ := d.str(f["literal"], p+".literal")
-				d.noControl(a, p, s)
+				d.noNUL(a, p, s)
 				c.Args = append(c.Args, Template{{Literal: s}})
 			}
 			continue
@@ -603,8 +615,10 @@ func (d *decoder) args(n *yaml.Node, path string, c *CLI, input *schema.Schema, 
 			if !leading {
 				continue
 			}
-			// A later placeholder can also lead if this one expands to "".
+			// A later placeholder can also lead if this one expands to "",
+			// which only strings can do.
 			s := input.Property(part.Var)
+			leading = s.HasType("string")
 			if s.HasType("string") {
 				s.Forbid(`^-`)
 			} else if zero := json.Number("0"); s.HasType("integer") && (s.Minimum == nil || strings.HasPrefix(s.Minimum.String(), "-")) {
@@ -641,7 +655,7 @@ func (d *decoder) env(n *yaml.Node, path string, c *CLI) {
 		switch {
 		case f["value"] != nil:
 			e.Value, _ = d.str(f["value"], p+".value")
-			d.noControl(v, p, e.Value)
+			d.noNUL(v, p, e.Value)
 			if strings.Contains(e.Value, "{{") {
 				d.errorf(v, p, "placeholders are not allowed in env")
 			}

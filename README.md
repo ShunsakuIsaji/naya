@@ -74,14 +74,46 @@ Human / AI Agent
 - IoT機器の障害調査
 - 読み取り専用の運用スクリプトのAPI化
 
-## Intended usage
+## Usage
+
+Go 1.27.5以降でビルドする。生成されるのは単一のバイナリである。
 
 ```bash
-naya validate -c naya.yaml
-naya serve -c naya.yaml
+go build ./cmd/naya
+
+./naya validate -c examples/naya.yaml              # 設定の構造だけを検査する
+./naya validate -c examples/naya.yaml --check-env  # 環境変数とcommandの解決も検査する
+./naya openapi -c examples/naya.yaml               # OpenAPI 3.1を標準出力に出す
+./naya serve -c examples/naya.yaml [--debug]       # 全検査の後に起動する
 ```
 
-MVPは読み取り専用の操作とGETのみに対応する。
+`serve` と `--check-env` には、設定が参照する環境変数とコマンドが必要である。[設定例](examples/naya.yaml) では `DEVICE_API_TOKEN` とAWS CLI v2を使う。
+
+```bash
+export DEVICE_API_TOKEN=...
+./naya serve -c examples/naya.yaml
+
+curl http://127.0.0.1:8080/openapi.json
+curl http://127.0.0.1:8080/devices/dev-1
+```
+
+- 成功は200で、抽出結果をそのまま返す。失敗は `{"error": {"code": ..., "message": ..., "request_id": ...}}` の形で、2xx以外で返す。
+- ログはJSON Linesでstderrに出力する。`--debug` では、失敗したCLIのstderrの先頭も記録する。`ambient` の認証情報は検出できないため、通常は使わない。
+- 終了コードは、成功が0、設定や環境の誤りが1、使い方の誤りが2である。
+- SIGTERMかSIGINTで受付を止め、10秒の猶予後に残りの実行を終了する。
+
+MVPは読み取り専用の操作とGETのみに対応する。動作環境はLinuxで、macOSは開発用途に限る。
+
+## What naya does not guarantee
+
+- エージェントがCLIや外部APIを直接使うことや、`~/.aws` や環境変数を自分で読むことは防げない。
+- 設定ファイルの改ざんは防げない。
+- `server.auth: none` では、同じマシンの他のユーザーも操作を呼び出せる。共用マシンでは `bearer` を使う。
+- 外部の応答は、スキーマを満たしても安全とは限らない。エージェントへの指示が含まれうる。
+- 秘密の検出は、`secret_env` で読み込んだ値の原文だけが対象である。Base64化や分割などで変形された秘密と、`ambient` でCLIが自分で取得する認証情報は検出できない。
+- `read_only: true` は管理者の宣言であり、nayaは真偽を検証しない。実際の権限はIAMなど外部側で絞る。
+- 抽出式の意味が正しいことは検証できない。
+- 自分でプロセスグループを離れたプロセスやSSH先で動き続けるコマンドの終了、naya自身が強制終了された場合の後始末は保証しない。抽出処理のメモリ使用量も厳密には制限しない。
 
 ## Non-goals
 
@@ -99,7 +131,7 @@ MCPへの対応は将来的なアダプターとして検討するが、初期�
 
 ## Project status
 
-Design phase. 仕様はレビューを反映したDraft v0.2で、実装は未着手である。
+SPEC v0.2のMVPを実装済みである。設定例のAWS CLI操作は、実際のサービスではまだ確認していない。
 
 - [SPEC.md](SPEC.md) — 技術仕様
 - [ACCEPTANCE.md](ACCEPTANCE.md) — 受け入れ条件
