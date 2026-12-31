@@ -517,3 +517,21 @@ func TestSEC06_RES10_PanicInRequestHandling(t *testing.T) {
 		}
 	}
 }
+
+// TestACC04_HostWithoutPortOnPort80 needs no socket: the handler already checks
+// the Host after New. Clients leave out the default port (SPEC §10.2).
+func TestACC04_HostWithoutPortOnPort80(t *testing.T) {
+	url, _ := externalServer(t)
+	s, err := server.New(panicConfig(t, "127.0.0.1:80", url), slog.New(slog.NewJSONHandler(io.Discard, nil)), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for host, want := range map[string]int{
+		"127.0.0.1": 200, "localhost": 200, "[::1]": 200, "127.0.0.1:80": 200, "localhost:80": 200, "[::1]:80": 200,
+		"127.0.0.1:8080": 403, "evil.example": 403, "evil.example:80": 403, "": 403,
+	} {
+		if got := hostStatus(s, host, "/http/a"); got != want {
+			t.Errorf("Host %q = %d, want %d", host, got, want)
+		}
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"os"
 	"strings"
 	"testing"
-	"time"
 )
 
 // Nothing connects to this address in configuration tests.
@@ -496,9 +495,7 @@ func TestCFG18_AmbientOperationsAreListed(t *testing.T) {
 	}
 	mustNotContain(t, "validate output", out+errOut, others...)
 	p := start(t, cfg, options{})
-	waitFor(t, 3*time.Second, "startup log lists ambient operations", func() bool {
-		log := p.stderr.String()
-		return strings.Contains(log, ids[0]) && strings.Contains(log, ids[1])
-	})
-	mustNotContain(t, "startup log", p.stderr.String(), others...)
+	if got := p.startup(t)["ambient_operations"]; mustJSON(got) != mustJSON(ids) {
+		t.Errorf("ambient_operations = %s, want exactly %s", mustJSON(got), mustJSON(ids))
+	}
 }

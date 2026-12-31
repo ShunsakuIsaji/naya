@@ -317,6 +317,8 @@ type options struct {
 	debug bool
 	// stderr replaces the captured log if set.
 	stderr *os.File
+	// wrap is put before the command line of naya and must exec it.
+	wrap []string
 }
 
 // unset removes a variable from the minimal environment.
@@ -371,8 +373,9 @@ func launch(t *testing.T, cfgText string, port int, o options) *proc {
 	if o.debug {
 		args = append(args, "--debug")
 	}
+	line := append(append(slices.Clone(o.wrap), nayaBin), args...)
 	p := &proc{
-		cmd: exec.Command(nayaBin, args...), port: port,
+		cmd: exec.Command(line[0], line[1:]...), port: port,
 		addr:   fmt.Sprintf("127.0.0.1:%d", port),
 		stderr: &lockedBuffer{}, stdout: &lockedBuffer{}, exited: make(chan struct{}),
 	}

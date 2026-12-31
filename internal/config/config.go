@@ -725,3 +725,18 @@ func (c *Config) AmbientOperations() []string {
 	}
 	return ids
 }
+
+// CommandPaths maps the ID of each CLI operation to its resolved executable.
+func (c *Config) CommandPaths() map[string]string {
+	paths := map[string]string{}
+	for _, o := range c.Operations {
+		if o.CLI == nil {
+			continue
+		}
+		paths[o.ID] = o.CLI.Path
+		if c.ContainsSecret(o.CLI.Path) {
+			paths[o.ID] = "(withheld: contains a secret)"
+		}
+	}
+	return paths
+}

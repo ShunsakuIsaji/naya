@@ -71,6 +71,7 @@ var expanded = regexp.MustCompile(`^operations\[[0-9]+\]\.(cli\.args\[[0-9]+\](\
 // checkTree rejects duplicate keys, non-string keys, anchors, aliases and
 // any {{ where placeholders are not expanded.
 func (d *decoder) checkTree(n *yaml.Node, path string) {
+	tagNumber(n)
 	if n.Kind == yaml.AliasNode || n.Anchor != "" {
 		d.errorf(n, path, "anchors and aliases are not supported")
 		return
@@ -91,6 +92,7 @@ func (d *decoder) checkTree(n *yaml.Node, path string) {
 	seen := map[string]bool{}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		k := n.Content[i]
+		tagNumber(k)
 		if k.Kind != yaml.ScalarNode || k.Tag != "!!str" {
 			d.errorf(k, path, "keys must be strings")
 			continue
@@ -103,6 +105,17 @@ func (d *decoder) checkTree(n *yaml.Node, path string) {
 			d.errorf(k, path, "keys must not contain {{")
 		}
 		d.checkTree(n.Content[i+1], child(path, k.Value))
+	}
+}
+
+// yamlNumber matches everything YAML may read as a number.
+var yamlNumber = regexp.MustCompile(`^[-+]?(0[xob][0-9a-fA-F_]+|(\.[0-9_]+|[0-9][0-9_]*(\.[0-9_]*)?)([eE][-+]?[0-9]+)?)$`)
+
+// tagNumber corrects the tag of unquoted, untagged (Style 0) numbers beyond a
+// float64, which the YAML library takes for strings.
+func tagNumber(n *yaml.Node) {
+	if n.Kind == yaml.ScalarNode && n.Style == 0 && n.Tag == "!!str" && yamlNumber.MatchString(n.Value) {
+		n.Tag = "!!float"
 	}
 }
 

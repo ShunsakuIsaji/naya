@@ -104,8 +104,20 @@ func TestOPS02_GracefulShutdown(t *testing.T) {
 		d := newDummy(t, "tool")
 		op := cliOp("run", "/run", d.exe, A{}, d.env(M{"grandchild": true, "hang": true}), nil)
 		op["timeout"] = "60s"
-		p := start(t, config(op), options{})
-		p.async(request{target: "/run", timeout: 30 * time.Second})
+		var u *upstream
+		u = newUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-u.done:
+			}
+		})
+		web := httpOp("get", "/get", u.URL, "/x", nil)
+		web["timeout"] = "60s"
+		p := start(t, config(op, web), options{})
+		stopped := []*pending{
+			p.async(request{target: "/run", timeout: 30 * time.Second}), p.async(request{target: "/get", timeout: 30 * time.Second}),
+		}
+		waitFor(t, 5*time.Second, "the upstream was called", func() bool { return u.count() == 1 })
 		waitFor(t, 5*time.Second, "grandchild is running", func() bool { return len(d.events(t, "grandchild")) == 1 })
 		begin := time.Now()
 		if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
@@ -114,6 +126,9 @@ func TestOPS02_GracefulShutdown(t *testing.T) {
 		waitExit(t, p, 15*time.Second)
 		if took := time.Since(begin); took < 9*time.Second {
 			t.Errorf("exited after %v, want a grace period of 10s", took)
+		}
+		for _, q := range stopped {
+			wantError(t, q.wait(t), 500, "INTERNAL_ERROR")
 		}
 		wantGroupGone(t, d.only(t).Pgid, time.Second)
 	})

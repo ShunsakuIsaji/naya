@@ -32,6 +32,7 @@ type behavior struct {
 	Hang        bool   `json:"hang"`         // never finish, without any output
 	Linger      bool   `json:"linger"`       // never finish after writing the output
 	Grandchild  bool   `json:"grandchild"`   // leave a sleeping child that holds stdout
+	Leftover    bool   `json:"leftover"`     // leave a sleeping child without any inherited stream
 	Exit        int    `json:"exit"`
 }
 
@@ -69,10 +70,12 @@ func main() {
 		in, err := io.ReadAll(os.Stdin)
 		record(b.Log, map[string]any{"event": "stdin", "bytes": len(in), "ok": err == nil})
 	}
-	if b.Grandchild {
+	if b.Grandchild || b.Leftover {
 		c := exec.Command(exe, "grandchild-sleep")
-		c.Stdout = os.Stdout
-		c.Stderr = os.Stderr
+		if b.Grandchild {
+			c.Stdout = os.Stdout
+			c.Stderr = os.Stderr
+		}
 		check(c.Start())
 		record(b.Log, map[string]any{"event": "grandchild", "pid": c.Process.Pid})
 	}

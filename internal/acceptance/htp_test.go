@@ -241,9 +241,7 @@ func TestHTP07_NoImplicitRetry(t *testing.T) {
 	}()
 	p := start(t, config(httpOp("get", "/get", "http://"+l.Addr().String(), "/x", nil)), options{})
 	wantBody(t, p.get(t, "/get"), `{"ok":true}`)
-	if r := p.get(t, "/get"); r.status < 500 {
-		t.Errorf("second call = %d, want a failure: %s", r.status, r.body)
-	}
+	wantError(t, p.get(t, "/get"), 502, "UPSTREAM_UNREACHABLE")
 	if n := count.Load(); n != 2 {
 		t.Errorf("server received %d requests, want 2", n)
 	}

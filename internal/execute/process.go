@@ -15,7 +15,8 @@ import (
 	"github.com/ShunsakuIsaji/naya/internal/schema"
 )
 
-// maxDepth matches the nesting limit of encoding/json.
+// maxDepth is the number of nested arrays and objects allowed (SPEC §8). It
+// equals the limit that encoding/json applies when decoding.
 const maxDepth = 10000
 
 var errValue = errors.New("value cannot be represented")
@@ -119,14 +120,12 @@ func checkNumbers(v any, tick func() error) error {
 	return nil
 }
 
-// normalize copies v using only the types schema.Validate expects. It must
+// normalize copies v, which is inside depth arrays and objects, using only the
+// types schema.Validate expects. It must
 // not modify v, which can share constants with the compiled expression.
 func normalize(v any, depth int, tick func() error) (any, error) {
 	if err := tick(); err != nil {
 		return nil, err
-	}
-	if depth > maxDepth {
-		return nil, errValue
 	}
 	var n json.Number
 	switch v := v.(type) {
@@ -138,6 +137,9 @@ func normalize(v any, depth int, tick func() error) (any, error) {
 		}
 		return v, nil
 	case []any:
+		if depth == maxDepth {
+			return nil, errValue
+		}
 		out := make([]any, len(v))
 		for i, e := range v {
 			var err error
@@ -147,6 +149,9 @@ func normalize(v any, depth int, tick func() error) (any, error) {
 		}
 		return out, nil
 	case map[string]any:
+		if depth == maxDepth {
+			return nil, errValue
+		}
 		out := make(map[string]any, len(v))
 		for k, e := range v {
 			if !utf8.ValidString(k) {

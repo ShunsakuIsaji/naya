@@ -120,14 +120,15 @@ func validInput(id, q, n, flag string) bool {
 		(flag == "true" || flag == "false")
 }
 
-// parseQuery is a strict reading of SPEC §5: no duplicates, no bad escapes.
-func parseQuery(query, plus string) (map[string]string, error) {
+// parseQuery is a strict reading of SPEC §5: no duplicates, no bad escapes,
+// "+" means a space and only "&" separates.
+func parseQuery(query string) (map[string]string, error) {
 	out := map[string]string{}
 	for _, pair := range strings.Split(query, "&") {
 		if pair == "" {
 			continue
 		}
-		k, v, _ := strings.Cut(strings.ReplaceAll(pair, "+", url.PathEscape(plus)), "=")
+		k, v, _ := strings.Cut(strings.ReplaceAll(pair, "+", "%20"), "=")
 		k, err1 := url.PathUnescape(k)
 		v, err2 := url.PathUnescape(v)
 		if _, dup := out[k]; dup || err1 != nil || err2 != nil || !utf8.ValidString(k) {
@@ -288,23 +289,17 @@ func FuzzRawTarget(f *testing.F) {
 			}
 		}
 		id, err := url.PathUnescape(segs[2])
-		// SPEC does not say whether "+" means a space, so both are allowed.
-		var last string
-		for _, plus := range []string{" ", "+"} {
-			values, qerr := parseQuery(query, plus)
-			if err != nil || qerr != nil || len(values) != 3 {
-				t.Fatalf("malformed target was executed (%v, %v, %v)", err, qerr, values)
-			}
-			q, n, flag := values["q"], values["n"], values["flag"]
-			if !validInput(id, q, n, flag) {
-				last = fmt.Sprintf("invalid input was executed: %q %q %q %q", id, q, n, flag)
-				continue
-			}
-			if last = upstreamDiff(got[0], id, q, n, flag); last == "" {
-				return
-			}
+		values, qerr := parseQuery(query)
+		if err != nil || qerr != nil || len(values) != 3 {
+			t.Fatalf("malformed target was executed (%v, %v, %v)", err, qerr, values)
 		}
-		t.Fatal(last)
+		q, n, flag := values["q"], values["n"], values["flag"]
+		if !validInput(id, q, n, flag) {
+			t.Fatalf("invalid input was executed: %q %q %q %q", id, q, n, flag)
+		}
+		if diff := upstreamDiff(got[0], id, q, n, flag); diff != "" {
+			t.Fatal(diff)
+		}
 	})
 }
 

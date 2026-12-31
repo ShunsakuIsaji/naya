@@ -98,6 +98,7 @@ curl http://127.0.0.1:8080/devices/dev-1
 ```
 
 - 成功は200で、抽出結果をそのまま返す。失敗は `{"error": {"code": ..., "message": ..., "request_id": ...}}` の形で、2xx以外で返す。
+- 起動時ログには、待ち受けアドレス（`address`）、`ambient` に依存する操作（`ambient_operations`）、CLI操作ごとに解決した `command` の絶対パス（`commands`）を示す。
 - ログはJSON Linesでstderrに出力する。`--debug` では、失敗したCLIのstderrの先頭も記録する。`ambient` の認証情報は検出できないため、通常は使わない。
 - 終了コードは、成功が0、設定や環境の誤りが1、使い方の誤りが2である。
 - SIGTERMかSIGINTで受付を止め、10秒の猶予後に残りの実行を終了する。

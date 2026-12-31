@@ -102,7 +102,7 @@ func (s *Server) Run(ctx context.Context) error {
 			}
 		},
 	}
-	s.log.Info("listening", "address", addr.String(), "ambient_operations", s.cfg.AmbientOperations())
+	s.log.Info("listening", "address", addr.String(), "ambient_operations", s.cfg.AmbientOperations(), "commands", s.cfg.CommandPaths())
 
 	failed := make(chan error, 1)
 	go func() { failed <- srv.Serve(ln) }()

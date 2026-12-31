@@ -59,6 +59,9 @@ func TestINP01_ValidInputReachesExecutor(t *testing.T) {
 		{"empty_string_is_a_value", "a", "text=&mode=slow&n=1&flag=true", "a", "", "slow", "1", "true"},
 		{"percent_encoded", "%61%31", "text=%26%3D%20%23&mode=%66ast&n=%37&flag=true", "a1", "&= #", "fast", "7", "true"},
 		{"decoded_once", "%2541", "text=%2541&mode=fast&n=7&flag=true", "%41", "%41", "fast", "7", "true"},
+		{"plus_is_space", "a1", "text=a+b&mode=fast&n=7&flag=true", "a1", "a b", "fast", "7", "true"},
+		{"encoded_plus", "a1", "text=a%2Bb&mode=fast&n=7&flag=true", "a1", "a+b", "fast", "7", "true"},
+		{"semicolon_is_part_of_value", "a1", "text=a;n=1&mode=fast&n=7&flag=true", "a1", "a;n=1", "fast", "7", "true"},
 		{"plus_in_path", "a+b", goodQuery, "a+b", "ab", "fast", "7", "true"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -171,6 +174,14 @@ func TestINP04_MalformedRequests(t *testing.T) {
 	w.reject(t, "invalid_utf8_in_value", "a1", "text=%FF&mode=fast&n=7&flag=true")
 	w.reject(t, "truncated_utf8_in_value", "a1", "text=a%E3%81&mode=fast&n=7&flag=true")
 	w.reject(t, "invalid_utf8_in_key", "a1", goodQuery+"&%FF=1")
+
+	w.reject(t, "semicolon_does_not_separate", "a1", "text=ab;mode=fast&n=7&flag=true")
+	w.reject(t, "plus_in_integer", "a1", "text=ab&mode=fast&n=+7&flag=true")
+	for name, r := range map[string]request{
+		"openapi_query": {target: "/openapi.json?x=1"}, "openapi_body": {target: "/openapi.json", body: "x"},
+	} {
+		t.Run(name, func(t *testing.T) { wantError(t, w.p.do(t, r), 400, "INVALID_INPUT") })
+	}
 
 	before := w.runs(t)
 	for _, prefix := range []string{"/h/", "/c/"} {
@@ -285,22 +296,16 @@ func TestINP07_NoRedirects(t *testing.T) {
 	}
 }
 
-// texts returns every string value inside v, without object keys.
-func texts(v any) []string {
-	var out []string
-	switch n := v.(type) {
-	case string:
-		out = append(out, n)
-	case M:
-		for _, e := range n {
-			out = append(out, texts(e)...)
-		}
-	case A:
-		for _, e := range n {
-			out = append(out, texts(e)...)
-		}
+// wantRule checks the exact details of SPEC §9. An empty field must be absent.
+func wantRule(t *testing.T, r *response, field, rule string) {
+	t.Helper()
+	want := M{"rule": rule}
+	if field != "" {
+		want["field"] = field
 	}
-	return out
+	if got := wantError(t, r, 400, "INVALID_INPUT").Details; mustJSON(got) != mustJSON(want) {
+		t.Errorf("details = %s, want %s", mustJSON(got), mustJSON(want))
+	}
 }
 
 func TestINP08_InvalidInputNamesItemAndRule(t *testing.T) {
@@ -314,29 +319,51 @@ func TestINP08_InvalidInputNamesItemAndRule(t *testing.T) {
 		{"enum", "a1", "text=ab&mode=" + mark + "&n=7&flag=true", "mode", "enum", mark},
 		{"minimum", "a1", "text=ab&mode=fast&n=-987654321&flag=true", "n", "minimum", "987654321"},
 		{"maximum", "a1", "text=ab&mode=fast&n=987654321&flag=true", "n", "maximum", "987654321"},
-		{"integer_type", "a1", "text=ab&mode=fast&n=" + mark + "&flag=true", "n", "", mark},
-		{"boolean_type", "a1", "text=ab&mode=fast&n=7&flag=" + mark, "flag", "", mark},
+		{"integer_type", "a1", "text=ab&mode=fast&n=" + mark + "&flag=true", "n", "type", mark},
+		{"integer_overflow", "a1", "text=ab&mode=fast&n=9876543219876543210&flag=true", "n", "type", "987654321"},
+		{"boolean_type", "a1", "text=ab&mode=fast&n=7&flag=" + mark, "flag", "type", mark},
 		{"required", "a1", "text=ab&mode=fast&n=7", "flag", "required", ""},
-		{"duplicate", "a1", goodQuery + "&text=" + mark, "text", "", mark},
+		{"duplicate", "a1", goodQuery + "&text=" + mark, "text", "duplicate", mark},
+		{"encoding_query", "a1", "text=" + mark + "%zz&mode=fast&n=7&flag=true", "text", "encoding", mark},
+		{"utf8_query", "a1", "text=" + mark + "%FF&mode=fast&n=7&flag=true", "text", "encoding", mark},
+		{"utf8_path", "a%FF", goodQuery, "id", "encoding", "%FF"},
+		{"control_character", "a1", "text=a%01b&mode=fast&n=7&flag=true", "text", "not", "a%01b"},
+		// No field: these are not about a defined item.
+		{"undefined_key", "a1", goodQuery + "&" + mark + "=1", "", "additionalProperties", mark},
+		{"undefined_key_value", "a1", goodQuery + "&other=" + mark, "", "additionalProperties", "other"},
+		{"path_item_in_query", "a1", goodQuery + "&id=" + mark, "", "additionalProperties", mark},
+		{"encoding_key", "a1", goodQuery + "&" + mark + "%zz=1", "", "encoding", mark},
+		{"utf8_key", "a1", goodQuery + "&" + mark + "%FF=1", "", "encoding", mark},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			for _, prefix := range []string{"/h/", "/c/"} {
 				r := w.p.get(t, prefix+c.id+"?"+c.query)
-				e := wantError(t, r, 400, "INVALID_INPUT")
-				details := mustJSON(e.Details)
-				if !strings.Contains(details, `"`+c.item+`"`) {
-					t.Errorf("details do not name %q: %s", c.item, details)
-				}
-				// The rule is a non-empty text besides the item name.
-				rules := slices.DeleteFunc(texts(e.Details), func(s string) bool { return s == c.item || strings.TrimSpace(s) == "" })
-				if len(rules) == 0 || !strings.Contains(strings.Join(rules, " "), c.rule) {
-					t.Errorf("details do not state the rule %q: %s", c.rule, details)
-				}
+				wantRule(t, r, c.item, c.rule)
 				if c.value != "" {
 					mustNotContain(t, "response", r.all(), c.value)
 				}
 			}
 		})
+	}
+	t.Run("body", func(t *testing.T) {
+		wantRule(t, w.p.do(t, request{target: "/h/a1?" + goodQuery, body: mark}), "", "body")
+		wantRule(t, w.p.do(t, request{target: "/c/a1?" + goodQuery, body: mark, chunked: true}), "", "body")
+	})
+
+	d := newDummy(t, "tool")
+	u := newUpstream(t, nil)
+	p := start(t, config(
+		echoOp(d, "head", A{"{{v}}"}, M{"v": str("^.*$")}),
+		echoOp(d, "head_int", A{"{{v}}"}, M{"v": integer()}),
+		echoOp(d, "constant", A{"{{v}}"}, M{"v": M{"type": "string", "pattern": "^.*$", "maxLength": 9, "const": "x"}}),
+		echoOp(d, "short", A{"v={{v}}"}, M{"v": M{"type": "string", "pattern": "^.*$", "minLength": 3, "maxLength": 9}}),
+		httpOp("segment", "/segment/{v}", u.URL, "/{{v}}", M{"v": str("^.*$")}),
+	), options{})
+	for target, rule := range map[string]string{
+		"/head?v=-x": "not", "/head_int?v=-1": "minimum", "/constant?v=y": "const", "/short?v=ab": "minLength",
+		"/segment/%2E%2E": "not", "/segment/a%2Fb": "not",
+	} {
+		t.Run(target, func(t *testing.T) { wantRule(t, p.get(t, target), "v", rule) })
 	}
 }
 
