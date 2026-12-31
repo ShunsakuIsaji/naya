@@ -109,7 +109,7 @@ func (d *decoder) checkTree(n *yaml.Node, path string) {
 }
 
 // yamlNumber matches everything YAML may read as a number.
-var yamlNumber = regexp.MustCompile(`^[-+]?(0[xob][0-9a-fA-F_]+|(\.[0-9_]+|[0-9][0-9_]*(\.[0-9_]*)?)([eE][-+]?[0-9]+)?)$`)
+var yamlNumber = regexp.MustCompile(`^[-+]?(0b_*[01][01_]*|0o_*[0-7][0-7_]*|0x_*[0-9a-fA-F][0-9a-fA-F_]*|(\._*[0-9][0-9_]*|[0-9][0-9_]*(\.[0-9_]*)?)([eE][-+]?[0-9]+)?)$`)
 
 // tagNumber corrects the tag of unquoted, untagged (Style 0) numbers beyond a
 // float64, which the YAML library takes for strings.

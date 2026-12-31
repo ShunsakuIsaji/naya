@@ -159,16 +159,18 @@ func TestCLI06_AmbientEnvironment(t *testing.T) {
 	env := d.env(nil)
 	env["FIXED"] = M{"value": "v1"}
 	env["COPIED"] = M{"from_env": "SOURCE_VAR"}
+	env["BLANK"] = M{"from_env": "BLANK_SOURCE_VAR"} // set but empty (SPEC §7.3)
 	op := cliOp("run", "/run", d.exe, A{}, env, nil)
 	op["cli"].(M)["credentials"] = "ambient"
 	op["cli"].(M)["env"].(M)["DUMMY"] = M{"value": d.behavior(M{"stdout": "{}"})}
 	penv := parentEnv()
 	penv["HOME"], penv["USER"], penv["PATH"] = t.TempDir(), "someone", "/usr/bin:/bin:/opt/none"
+	penv["BLANK_SOURCE_VAR"] = ""
 	p := start(t, config(op), options{env: penv})
 	wantOK(t, p.get(t, "/run"))
 	wantEnv(t, d.only(t).Env, map[string]string{
 		"HOME": penv["HOME"], "USER": "someone", "PATH": penv["PATH"],
-		"FIXED": "v1", "COPIED": "from-parent", "DUMMY": d.behavior(M{"stdout": "{}"}),
+		"FIXED": "v1", "COPIED": "from-parent", "BLANK": "", "DUMMY": d.behavior(M{"stdout": "{}"}),
 	})
 }
 
