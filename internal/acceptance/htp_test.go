@@ -195,7 +195,7 @@ func TestHTP06_Unreachable(t *testing.T) {
 	plain := newUpstream(t, nil)
 	op := func(id, base string) M { return httpOp(id, "/"+id, base, "/x", nil) }
 	p := start(t, config(
-		op("refused", deadBaseWith(freePort(t))),
+		op("refused", deadBaseWith(deadPort(t))),
 		op("unresolved", "http://"+offlineHost),
 		op("untrusted", tlsServer.URL),
 		op("not_tls", strings.Replace(plain.URL, "http://", "https://", 1)),

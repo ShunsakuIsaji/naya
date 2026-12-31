@@ -29,7 +29,8 @@ type behavior struct {
 	Echo        bool   `json:"echo"`         // print {"args": [...]}
 	ReadStdin   bool   `json:"read_stdin"`   // read stdin until EOF first
 	WaitFile    string `json:"wait_file"`    // block until this file exists
-	Hang        bool   `json:"hang"`         // never finish
+	Hang        bool   `json:"hang"`         // never finish, without any output
+	Linger      bool   `json:"linger"`       // never finish after writing the output
 	Grandchild  bool   `json:"grandchild"`   // leave a sleeping child that holds stdout
 	Exit        int    `json:"exit"`
 }
@@ -103,6 +104,9 @@ func main() {
 	}
 	if b.Echo {
 		json.NewEncoder(os.Stdout).Encode(map[string]any{"args": os.Args[1:]})
+	}
+	if b.Linger {
+		select {}
 	}
 	record(b.Log, map[string]any{"event": "finish"})
 	os.Exit(b.Exit)

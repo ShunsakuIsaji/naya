@@ -2,12 +2,10 @@ package server_test
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -59,32 +57,13 @@ func (r *recorder) take() []string {
 	return u
 }
 
-// listening signals the log record that Run writes once it accepts requests.
-type listening struct {
-	once  sync.Once
-	ready chan struct{}
-}
-
-func (l *listening) Write(p []byte) (int, error) {
-	if strings.Contains(string(p), "listening") {
-		l.once.Do(func() { close(l.ready) })
-	}
-	return len(p), nil
-}
-
 // inputServer returns a running server and its address. It has to run because
 // the Host check of SPEC §10.2 needs the port that is really in use.
 func inputServer(tb testing.TB) (*server.Server, *recorder, string) {
 	up := newRecorder(tb)
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		tb.Fatal(err)
-	}
-	addr := l.Addr().String()
-	l.Close()
 	c, err := config.Parse("naya.yaml", []byte(fmt.Sprintf(`
 version: "1"
-server: {auth: none, listen: %q}
+server: {auth: none, listen: "127.0.0.1:0"}
 operations:
   - id: get
     description: d
@@ -109,27 +88,14 @@ operations:
       credentials: none
     response: {format: json, extract: "."}
     output: {type: object, additionalProperties: true, properties: {}}
-`, addr, up.URL)))
+`, up.URL)))
 	if err != nil {
 		tb.Fatal(err)
 	}
 	if err := c.ResolveEnv(func(string) (string, bool) { return "", false }); err != nil {
 		tb.Fatal(err)
 	}
-	log := &listening{ready: make(chan struct{})}
-	s, err := server.New(c, slog.New(slog.NewJSONHandler(log, nil)), false)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	ctx, stop := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- s.Run(ctx) }()
-	tb.Cleanup(func() { stop(); <-done })
-	select {
-	case <-log.ready:
-	case <-time.After(10 * time.Second):
-		tb.Fatal("the server did not start")
-	}
+	s, addr, _ := runServer(tb, c, false, false)
 	return s, up, addr
 }
 

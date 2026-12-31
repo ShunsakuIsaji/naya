@@ -136,7 +136,7 @@ func TestSEC04_ValuesStayOutOfErrorsAndLogs(t *testing.T) {
 		return cliOp(id, "/"+id+"/{id}", d.exe, A{"--id={{id}}"}, d.env(b), idInput())
 	}
 	p := start(t, config(
-		h("connect", deadBaseWith(freePort(t)), "."), h("error", u.URL, "."), h("syntax", u.URL, "."),
+		h("connect", deadBaseWith(deadPort(t)), "."), h("error", u.URL, "."), h("syntax", u.URL, "."),
 		h("runtime", u.URL, ".v + 1"), h("thrown", u.URL, "error(.v)"), h("contract", u.URL, "{v: .v}"), h("contract_key", u.URL, ".o"),
 		cli("exit", M{"stderr": outMark, "stdout": outMark, "exit": 4}), cli("garbage", M{"stdout": outMark}),
 	), options{})

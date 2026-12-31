@@ -324,7 +324,7 @@ func newErrorWorld(t *testing.T, debug bool) *errorWorld {
 
 	cfg := config(
 		viaHTTP("ok", u.URL, b), item, viaHTTP("fail", u.URL, h), viaHTTP("badjson", u.URL, b), viaHTTP("badout", u.URL, h),
-		viaHTTP("unreachable", deadBaseWith(freePort(t)), b),
+		viaHTTP("unreachable", deadBaseWith(deadPort(t)), b),
 		viaCLI("cli_ok", M{"stdout": `{"v":"fine"}`}), viaCLI("cli_fail", M{"stdout": `{"v":"x"}`, "exit": 3}),
 		viaCLI("cli_badjson", M{"stdout_env": "KEY", "stdout": "x"}), viaCLI("cli_reflect", M{"stdout_env": "KEY"}),
 		hang, big, viaCLI("gate", M{"wait_file": gate, "stdout": `{"v":"fine"}`}))

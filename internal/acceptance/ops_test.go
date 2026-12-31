@@ -87,7 +87,7 @@ func TestOPS02_GracefulShutdown(t *testing.T) {
 			if err := p.cmd.Process.Signal(sig); err != nil {
 				t.Fatal(err)
 			}
-			waitFor(t, 3*time.Second, "new connections are refused", func() bool { return !p.connectable() })
+			waitFor(t, 3*time.Second, "new connections are refused", func() bool { return !p.accepts() })
 			if !p.running() || len(groupMembers(d.only(t).Pgid)) == 0 {
 				t.Fatal("the running request was not given a grace period")
 			}

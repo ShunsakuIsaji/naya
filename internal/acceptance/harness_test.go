@@ -23,7 +23,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -94,24 +93,35 @@ func unique(prefix string) string {
 	return prefix + hex.EncodeToString(b)
 }
 
-// Ports are taken below the ephemeral range so that outgoing connections and
-// httptest servers in parallel tests cannot take them in the meantime.
-var nextPort atomic.Int32
-
-func init() { nextPort.Store(int32(20000 + (os.Getpid()*37)%8000)) }
-
+// freePort returns a port chosen by the kernel. Another process may still take
+// it before naya binds it; startText then moves to another port.
 func freePort(t *testing.T) int {
 	t.Helper()
-	for range 2000 {
-		p := int(nextPort.Add(1))
-		l, err := net.Listen("tcp", fmt.Sprintf(":%d", p))
-		if err == nil {
-			l.Close()
-			return p
-		}
+	l, err := net.Listen("tcp", ":0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("no free port")
-	return 0
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// deadPort returns a port that refuses connections until the test ends: it is
+// bound, so nobody else can use it, but nothing listens.
+func deadPort(t *testing.T) int {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Close(fd) })
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	sa, err := syscall.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sa.(*syscall.SockaddrInet4).Port
 }
 
 // pct percent-encodes everything except ASCII letters and digits.
@@ -416,6 +426,40 @@ func (p *proc) connectable() bool {
 	return true
 }
 
+// listenPorts returns the ports on which this very process listens. Asking the
+// kernel, not the port, keeps other processes out of the answer.
+func (p *proc) listenPorts() []int {
+	sockets := map[string]bool{}
+	fds, _ := filepath.Glob(fmt.Sprintf("/proc/%d/fd/*", p.cmd.Process.Pid))
+	for _, fd := range fds {
+		link, _ := os.Readlink(fd)
+		if inode, ok := strings.CutPrefix(link, "socket:["); ok {
+			sockets[strings.TrimSuffix(inode, "]")] = true
+		}
+	}
+	if len(sockets) == 0 {
+		return nil
+	}
+	var ports []int
+	for _, table := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		b, _ := os.ReadFile(table)
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) < 10 || f[3] != "0A" || !sockets[f[9]] {
+				continue
+			}
+			port, _ := strconv.ParseInt(f[1][strings.LastIndexByte(f[1], ':')+1:], 16, 32)
+			ports = append(ports, int(port))
+		}
+	}
+	return ports
+}
+
+// accepts reports whether new connections reach this process.
+func (p *proc) accepts() bool { return slices.Contains(p.listenPorts(), p.port) && p.connectable() }
+
+const addrInUse = "address already in use"
+
 func prepare(t *testing.T, cfg M) (string, int) {
 	t.Helper()
 	port := freePort(t)
@@ -437,29 +481,38 @@ func start(t *testing.T, cfg M, o options) *proc {
 
 func startText(t *testing.T, text string, port int, o options) *proc {
 	t.Helper()
-	p := launch(t, text, port, o)
-	deadline := time.Now().Add(15 * time.Second)
-	for !p.connectable() {
-		if !p.running() {
-			t.Fatalf("naya did not start (exit %d):\n%s\nconfig:\n%s",
-				p.cmd.ProcessState.ExitCode(), p.stderr, clip(text))
+	for attempt := 1; ; attempt++ {
+		p := launch(t, text, port, o)
+		deadline := time.Now().Add(15 * time.Second)
+		for p.running() {
+			if p.accepts() {
+				return p
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("naya did not listen on port %d in time:\n%s", port, p.stderr)
+			}
+			time.Sleep(3 * time.Millisecond)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("naya did not listen in time:\n%s", p.stderr)
+		// Only a lost race for the port justifies another attempt. A redirected
+		// stderr hides the reason.
+		if attempt == 5 || o.stderr == nil && !strings.Contains(p.stderr.String(), addrInUse) {
+			t.Fatalf("naya did not start (exit %d):\n%s\nconfig:\n%s", p.cmd.ProcessState.ExitCode(), p.stderr, clip(text))
 		}
-		time.Sleep(3 * time.Millisecond)
+		next := freePort(t)
+		text = strings.ReplaceAll(text, fmt.Sprintf(":%d", port), fmt.Sprintf(":%d", next))
+		port = next
 	}
-	return p
 }
 
-// refused asserts "does not start": exit code 1 and a port that never opens.
+// refused asserts "does not start": exit code 1 without ever listening, on the
+// configured port or any other.
 func refused(t *testing.T, text string, port int, env map[string]string) string {
 	t.Helper()
 	p := launch(t, text, port, options{env: env})
 	deadline := time.Now().Add(10 * time.Second)
 	for p.running() {
-		if p.connectable() {
-			t.Fatalf("port %d opened although the configuration is invalid:\n%s", port, clip(text))
+		if ports := p.listenPorts(); len(ports) > 0 {
+			t.Fatalf("naya listens on %v although the configuration is invalid:\n%s", ports, clip(text))
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("naya neither exited nor listened")
@@ -469,10 +522,11 @@ func refused(t *testing.T, text string, port int, env map[string]string) string 
 	if code := p.cmd.ProcessState.ExitCode(); code != 1 {
 		t.Errorf("exit code = %d, want 1\n%s", code, p.stderr)
 	}
-	if p.connectable() {
-		t.Errorf("port %d is open after exit", port)
+	out := p.stderr.String() + p.stdout.String()
+	if strings.Contains(out, addrInUse) {
+		t.Errorf("naya accepted the invalid configuration and tried to listen:\n%s", out)
 	}
-	return p.stderr.String() + p.stdout.String()
+	return out
 }
 
 // ---- raw HTTP client ----

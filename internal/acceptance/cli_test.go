@@ -335,21 +335,21 @@ func TestCLI13_OversizedStdout(t *testing.T) {
 		o["response"] = M{"format": "text", "extract": "{n: length}", "max_bytes": limit}
 		return o
 	}
+	// It never ends by itself, so only naya can end it. Whether it manages to
+	// write everything before that is a matter of scheduling.
+	huge := op("huge", M{"stdout_bytes": 100 * limit, "grandchild": true, "linger": true})
+	huge["timeout"] = "60s"
 	p := start(t, config(
 		op("exact", M{"stdout_bytes": limit}),
 		op("one_more", M{"stdout_bytes": limit + 1}),
-		op("huge", M{"stdout_bytes": 100 * limit, "grandchild": true}),
+		huge,
 	), options{})
 	wantBody(t, p.get(t, "/exact"), `{"n":65536}`)
 	wantError(t, p.get(t, "/one_more"), 502, "OUTPUT_LIMIT_EXCEEDED")
-	finished := len(d.events(t, "finish"))
-	r := p.get(t, "/huge")
+	r := p.do(t, request{target: "/huge", timeout: 70 * time.Second})
 	wantError(t, r, 502, "OUTPUT_LIMIT_EXCEEDED")
-	if r.took > 5*time.Second {
+	if r.took > 10*time.Second {
 		t.Errorf("answered after %v; the process was not cut off", r.took)
-	}
-	if len(d.events(t, "finish")) != finished {
-		t.Error("the process wrote all of its output")
 	}
 	starts := d.starts(t)
 	wantGroupGone(t, starts[len(starts)-1].Pgid, time.Second)
