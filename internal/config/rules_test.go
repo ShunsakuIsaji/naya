@@ -371,6 +371,21 @@ func TestErrorsDoNotShowSecrets(t *testing.T) {
 			}
 		})
 	}
+	// SPEC §10.3: 8 bytes is the shortest value that is searched for.
+	t.Run("shortest secret", func(t *testing.T) {
+		const secret = "secret-8"
+		cfg, err := parseText(strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: /none/"+secret, 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = cfg.ResolveEnv(func(k string) (string, bool) { return secret, k == "KEY" })
+		if err == nil || strings.Contains(err.Error(), secret) {
+			t.Errorf("the error shows the secret: %v", err)
+		}
+		if !cfg.ContainsSecret("x" + secret) {
+			t.Error("the secret is not searched for")
+		}
+	})
 	t.Run("too short for a token", func(t *testing.T) {
 		text := strings.Replace(cliText, "auth: none", "auth: {bearer: {secret_env: KEY}}", 1)
 		cfg, err := parseText(strings.Replace(text, "command: tool", "command: /none/"+secret, 1))
