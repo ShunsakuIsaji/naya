@@ -2,13 +2,20 @@ package acceptance
 
 import (
 	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // This file is the counterpart of readme_unix_test.go and has the examples that
@@ -48,6 +55,8 @@ foreach ($statement in $tree.EndBlock.Statements) {
         $value | ForEach-Object { [Console]::Error.WriteLine("$_") }
         exit 1
     }
+    # New-Item returns an object that ConvertTo-Json would follow without end.
+    if ($value -is [IO.FileSystemInfo]) { $value = $value.FullName }
     if ($value -is [string]) { $value = [string]$value }
     [Console]::Out.WriteLine((ConvertTo-Json -Compress -Depth 20 -InputObject @{ command = $command; value = $value }))
 }
@@ -233,3 +242,171 @@ func TestREADME_BadBatchFile(t *testing.T) {
 
 // deviceLine is the line that device.cmd prints.
 func deviceLine(id string) string { return `{"id":` + mustJSON(id) + `,"status":"online"}` }
+
+// ---- the folder of the scripts ----
+
+const (
+	sidAuthenticatedUsers = "S-1-5-11"
+	sidUsers              = "S-1-5-32-545"
+	sidAdministrators     = "S-1-5-32-544"
+	sidSystem             = "S-1-5-18"
+
+	// writeRights are FILE_WRITE_DATA and FILE_APPEND_DATA. On a folder they
+	// create files and folders.
+	writeRights = 0x2 | 0x4
+	fullControl = 0x1f01ff // FILE_ALL_ACCESS
+)
+
+// fileAccess is the access list of a file or folder. It has SIDs, because the
+// names of the groups depend on the language of Windows.
+type fileAccess struct {
+	allowed   map[string]uint32 // the rights of all entries together
+	protected bool              // inherits nothing
+	text      string            // SDDL, for messages
+}
+
+func accessOf(t *testing.T, path string) fileAccess {
+	t.Helper()
+	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("access list of %s: %v", path, err)
+	}
+	control, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("access list of %s: %v", path, err)
+	}
+	a := fileAccess{allowed: map[string]uint32{}, protected: control&windows.SE_DACL_PROTECTED != 0, text: sd.String()}
+	list, _, err := sd.DACL()
+	if err != nil || list == nil {
+		t.Fatalf("%s has no access list, so everyone has access: %v, %s", path, err, a.text)
+	}
+	for i := range uint32(list.AceCount) {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(list, i, &ace); err != nil {
+			t.Fatalf("entry %d of %s: %v, %s", i, path, err, a.text)
+		}
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			t.Fatalf("entry %d of %s has the type %d, want only entries that allow: %s", i, path, ace.Header.AceType, a.text)
+		}
+		a.allowed[(*windows.SID)(unsafe.Pointer(&ace.SidStart)).String()] |= uint32(ace.Mask)
+	}
+	return a
+}
+
+func (a fileAccess) String() string {
+	var b strings.Builder
+	for _, sid := range slices.Sorted(maps.Keys(a.allowed)) {
+		fmt.Fprintf(&b, "%s: %#x, ", sid, a.allowed[sid])
+	}
+	return b.String() + a.text
+}
+
+// The commands of the README leave a folder that only the reader, the
+// administrators and the system can use, also where the folder above lets other
+// users write as C:\ does.
+func TestREADME_ProtectedFolder(t *testing.T) {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	owners := []string{user.User.Sid.String(), sidAdministrators, sidSystem}
+	slices.Sort(owners)
+	owners = slices.Compact(owners)
+
+	// The test fails if this directory cannot be removed at its end.
+	parent := t.TempDir()
+	for _, grant := range []string{
+		"*" + sidAuthenticatedUsers + ":(OI)(CI)M",
+		"*" + sidUsers + ":(CI)(AD)",
+		"*" + sidUsers + ":(CI)(IO)(WD)",
+	} {
+		if out, err := exec.Command(systemDir("icacls.exe"), parent, "/grant", grant).CombinedOutput(); err != nil {
+			t.Fatalf("icacls %s /grant %s: %v\n%s", parent, grant, err, out)
+		}
+	}
+	t.Logf("folder above: %s", accessOf(t, parent))
+
+	// Without the commands, other users can write.
+	plain := filepath.Join(parent, "plain")
+	if err := os.Mkdir(plain, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plainFile := filepath.Join(plain, "device.cmd")
+	if err := os.WriteFile(plainFile, []byte("@exit /b 0\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ path, sid string }{
+		{plain, sidAuthenticatedUsers}, {plain, sidUsers}, {plainFile, sidAuthenticatedUsers},
+	} {
+		if a := accessOf(t, c.path); a.allowed[c.sid]&writeRights != writeRights {
+			t.Fatalf("%s cannot write to %s, so this test would prove nothing: %s", c.sid, c.path, a)
+		}
+	}
+
+	folder := filepath.Join(parent, "protected")
+	commands := readmeBlock(t, "run: powershell protect")
+	if n := strings.Count(commands, `C:\naya`); n != 3 {
+		t.Fatalf("the commands contain C:\\naya %d times, want 3:\n%s", n, commands)
+	}
+	typed := folder
+	if !regexp.MustCompile(`^[A-Za-z0-9:\\._~-]+$`).MatchString(typed) {
+		typed = "'" + strings.ReplaceAll(typed, "'", "''") + "'" // a user name with a space, for example
+	}
+	w := &workshop{dir: parent}
+	t.Logf("output:\n%s", w.run(t, "protect", strings.ReplaceAll(commands, `C:\naya`, typed)))
+
+	script := filepath.Join(folder, "device.cmd")
+	if err := os.WriteFile(script, []byte(readmeBlock(t, "file: device.cmd")), 0o600); err != nil {
+		t.Fatalf("the reader cannot save a script: %v; folder: %s", err, accessOf(t, folder))
+	}
+	for _, path := range []string{folder, script} {
+		a := accessOf(t, path)
+		t.Logf("%s: %s", path, a)
+		if got := slices.Sorted(maps.Keys(a.allowed)); !slices.Equal(got, owners) {
+			t.Errorf("%s: access for %q, want %q: %s", path, got, owners, a)
+		}
+		for _, sid := range owners {
+			if a.allowed[sid]&fullControl != fullControl {
+				t.Errorf("%s: %s has the rights %#x, want full control: %s", path, sid, a.allowed[sid], a)
+			}
+		}
+	}
+	if a := accessOf(t, folder); !a.protected {
+		t.Errorf("%s still inherits from the folder above: %s", folder, a)
+	}
+
+	op := scriptOp("device", script, A{"{{v}}"}, nil, anyText())
+	op["response"] = M{"format": "json", "extract": "{id, status}"}
+	p := start(t, config(op), options{debug: true})
+	wantBody(t, slowGet(t, p, "/device?v=dev-1"), deviceLine("dev-1"))
+}
+
+// The expression for secrets returns what was typed. Nobody types here, so
+// another command makes the SecureString; Read-Host itself is not checked.
+func TestREADME_SecretInputValue(t *testing.T) {
+	const typed = "Read-Host -AsSecureString"
+	if n := strings.Count(readmeSecretInput, typed); n != 1 {
+		t.Fatalf("%s contains %q %d times, want 1", readmeSecretInput, typed, n)
+	}
+	w := &workshop{dir: t.TempDir()}
+	values := []string{"token-123", ` a "b" 'c' $d %e% \f` + "`g ", "日本語"}
+	var commands strings.Builder
+	for _, v := range values {
+		secure := "ConvertTo-SecureString '" + strings.ReplaceAll(v, "'", "''") + "' -AsPlainText -Force"
+		commands.WriteString(strings.Replace(readmeSecretInput, typed, secure, 1) + "\n")
+	}
+	out := w.run(t, "secret input", commands.String())
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != len(values) {
+		t.Fatalf("%d results, want %d:\n%s", len(lines), len(values), out)
+	}
+	for i, line := range lines {
+		var r struct{ Value any }
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("the output is not JSON: %v\n%s", err, out)
+		}
+		if r.Value != values[i] {
+			t.Errorf("the expression returned %#v, want %q", r.Value, values[i])
+		}
+	}
+}

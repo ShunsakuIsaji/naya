@@ -34,7 +34,8 @@ import (
 //     one with a free port (serve and withPort);
 //   - base_url of http.yaml by a local server, together with
 //     allow_insecure_http (TestREADME_Commands);
-//   - the directory C:\naya by a temporary one (Windows only, withScripts);
+//   - the directory C:\naya by a temporary one (Windows only, withScripts
+//     and TestREADME_ProtectedFolder);
 //   - calc, which the bad example runs, by a harmless program (Windows only).
 //
 // They are not parallel, so that the slow start of PowerShell does not compete
@@ -59,6 +60,7 @@ var readmeExamples = map[string]string{
 	"run: powershell serve-http": "powershell", "run: powershell call-http": "powershell",
 	"run: powershell serve-scripts": "powershell", "run: powershell call-scripts": "powershell",
 	"run: powershell serve-pwsh": "powershell", "run: powershell call-pwsh": "powershell",
+	"run: powershell protect": "powershell",
 }
 
 const readmeAddress = "127.0.0.1:8080"
@@ -227,6 +229,17 @@ func readmeText(t *testing.T, pattern string) []string {
 		t.Fatalf("README.md has %d places like %s, want 1", len(all), pattern)
 	}
 	return all[0][1:]
+}
+
+// readmeSecretInput is the expression of README.md that reads a secret without
+// leaving it in the history.
+const readmeSecretInput = `[Net.NetworkCredential]::new('', (Read-Host -AsSecureString)).Password`
+
+// TestREADME_SecretInputValue evaluates the expression on Windows.
+func TestREADME_SecretInputIsStated(t *testing.T) {
+	if !strings.Contains(readRepoFile(t, "README.md"), readmeSecretInput) {
+		t.Errorf("README.md does not contain %s", readmeSecretInput)
+	}
 }
 
 func TestREADME_Markers(t *testing.T) {

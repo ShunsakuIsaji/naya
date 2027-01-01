@@ -342,10 +342,17 @@ func runCLIIn(t *testing.T, dir string, env map[string]string, args ...string) (
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, nayaBin, args...)
-	cmd.Env, cmd.Dir = environ(t, env), dir
+	// A naya built with -race sleeps for a second before it exits with 0. That
+	// gives other goroutines time to race, which only matters for a server:
+	// launch keeps the default. A race is still reported and still exits with 66.
+	cmd.Env, cmd.Dir = append(environ(t, env), "GORACE=atexit_sleep_ms=0"), dir
 	var o, e bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &o, &e
 	err := cmd.Run()
+	// A test that only expects a failure would take the exit code 66 for one.
+	if strings.Contains(e.String(), "DATA RACE") {
+		t.Errorf("naya %v reported a data race:\n%s", args, clip(e.String()))
+	}
 	if ctx.Err() != nil {
 		t.Fatalf("naya %v did not finish", args)
 	}

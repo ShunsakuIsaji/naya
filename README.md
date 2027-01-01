@@ -248,7 +248,9 @@ Invoke-RestMethod "http://127.0.0.1:8080/go/package?name=net/http"
 
 `name=-h` は `pattern` に合わないので、`go` を実行せずに400を返す。
 
-`pattern` を広げるときは、コマンドがその値をどう解釈するかを確かめる。この例で `.` と先頭の `/` を許すと、`go list` はローカルのファイルも読む。値が決まっているなら `enum` で列挙する。
+`pattern` を広げるときは、コマンドがその値をどう解釈するかを確かめる。この例で `.` を許すと、`./home/…` のような値で、`go list` がローカルのGoファイルを読むことがある（作業ディレクトリは `/`）。値が決まっているなら `enum` で列挙する。
+
+`go` は `ambient` で動くので、起動ユーザーが `go env -w` で保存した設定も使う。
 
 AWS CLIの例は [examples/naya.yaml](examples/naya.yaml) にある。
 
@@ -324,7 +326,7 @@ $env:DEVICE_API_TOKEN = "replace-with-your-token"
 Invoke-RestMethod http://127.0.0.1:8080/devices/dev-1
 ```
 
-トークンをコマンドに直接書くと、シェルの履歴に残る。実際のトークンは、bashなら `read -rs DEVICE_API_TOKEN && export DEVICE_API_TOKEN` で入力するか、秘密管理ツールから環境変数に渡す。
+トークンをコマンドに直接書くと、シェルの履歴に残る。実際のトークンは、bashなら `read -rs DEVICE_API_TOKEN && export DEVICE_API_TOKEN` で入力するか、秘密管理ツールから環境変数に渡す。PowerShellなら `$env:DEVICE_API_TOKEN = [Net.NetworkCredential]::new('', (Read-Host -AsSecureString)).Password` で入力できる。
 
 ### 認証の選び方
 
@@ -353,7 +355,16 @@ Windows 11とWindows Server 2022以降のx64に対応する。スクリプトの
 > [!IMPORTANT]
 > スクリプト、設定ファイル、`naya.exe` は、**自分と管理者だけが書き込めるフォルダー**に置く。書き換えられると、その内容がnayaのユーザーの権限で実行される。LinuxとmacOSでも同じである。
 
-以下の例は `C:\naya` に置く。`C:\` の直下に作ったフォルダーは、既定では同じマシンの他の利用者も書き換えられることがある。`icacls C:\naya` で確かめ、`Authenticated Users` や `Users` に変更（`M`）、書き込み（`W`）、フル（`F`）があれば外す。親から継承した権限（`I`）は、`icacls C:\naya /inheritance:d` で継承を切ってから、`icacls C:\naya /remove:g "Authenticated Users"` のように外す。その後の保存には、管理者として開いたターミナルが必要になることがある。
+以下の例は `C:\naya` に置く。`C:\` の直下に作ったフォルダーには、既定では同じマシンの他の利用者も書き込めることがある。ファイルを置く前に、フォルダーを新しく作り、自分、管理者、SYSTEMだけに権限を絞る。
+
+<!-- run: powershell protect -->
+```powershell
+New-Item -ItemType Directory C:\naya
+icacls C:\naya /inheritance:r /grant:r "$(whoami):(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-18:(OI)(CI)F"
+icacls C:\naya
+```
+
+`*S-1-5-32-544` は管理者（`Administrators`）、`*S-1-5-18` は `SYSTEM` を表す。最後のコマンドの表示が、自分、`Administrators`、`SYSTEM` の3つだけであることを確かめる。`New-Item` が「既に存在する」で失敗したら、そのフォルダーが他の利用者の作ったものでないかを確かめ、別の名前で作り直す。
 
 > [!WARNING]
 > バッチファイルでは、引数を必ず **`"%~1"`** と書く（2番目は `"%~2"`）。`%~1`、`%1`、`"%1"` では、nayaが許可した値でも引数が分かれたり、**別の命令が実行されたり**する。nayaはこれを防げない。変数に入れる場合は `set "id=%~1"` とし、使うときも `"%id%"` と引用符で囲む。
