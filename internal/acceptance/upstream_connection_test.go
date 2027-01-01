@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -51,28 +52,38 @@ func deafPort(t *testing.T) int {
 // it comes while the connection is being made. A refusal before that is not.
 func TestHTP10_ConnectionThatIsNeverEstablished(t *testing.T) {
 	t.Parallel()
-	const rounds, parallel = 25, 8
-	deaf, dead := deafPort(t), deadPort(t)
+	// Windows keeps abandoned attempts in the queue of a port and refuses further
+	// ones after about 200. So the attempts are spread over several ports, each
+	// of which gets 40 and the few of deafPort.
+	const rounds, parallel, ports = 25, 8, 5
+	dead := deadPort(t)
 	op := func(id, scheme string, port int, timeout string) M {
 		o := httpOp(id, "/"+id, scheme+"://127.0.0.1:"+strconv.Itoa(port), "/x", nil)
 		o["timeout"] = timeout
 		return o
 	}
-	cfg := config(op("deaf", "http", deaf, "200ms"), op("deaf_tls", "https", deaf, "200ms"), op("refused", "http", dead, "10s"), op("refused_tls", "https", dead, "10s"))
+	ops := []M{op("refused", "http", dead, "10s"), op("refused_tls", "https", dead, "10s")}
+	for i := range ports {
+		deaf, id := deafPort(t), fmt.Sprintf("deaf%d", i)
+		ops = append(ops, op(id, "http", deaf, "200ms"), op(id+"_tls", "https", deaf, "200ms"))
+	}
+	cfg := config(ops...)
 	setPath(cfg, "server.max_concurrency", 2*parallel)
 	p := start(t, cfg, options{})
-	wrong := map[string]int{}
-	for range rounds {
+	var wrong []string
+	for round := range rounds {
 		var late, early []*pending
 		for i := range parallel {
 			tls := []string{"", "_tls"}[i%2]
-			late = append(late, p.async(request{target: "/deaf" + tls}))
+			late = append(late, p.async(request{target: fmt.Sprintf("/deaf%d%s", round%ports, tls)}))
 			early = append(early, p.async(request{target: "/refused" + tls}))
 		}
-		for _, q := range late {
+		for i, q := range late {
 			r := q.wait(t)
 			if r.status != 504 {
-				wrong[fmt.Sprintf("%d %.40s", r.status, r.body)]++
+				// The time tells a refusal, which comes at once, from a deadline that
+				// is reported as something else.
+				wrong = append(wrong, fmt.Sprintf("round %d, request %d, port %d: %d after %v %.60s", round, i, round%ports, r.status, r.took, r.body))
 				continue
 			}
 			wantError(t, r, 504, "EXECUTION_TIMEOUT")
@@ -89,7 +100,7 @@ func TestHTP10_ConnectionThatIsNeverEstablished(t *testing.T) {
 		}
 	}
 	if len(wrong) > 0 {
-		t.Errorf("of %d requests that ran out of time, these were not answered with 504: %v", rounds*parallel, wrong)
+		t.Errorf("of %d requests with a time limit of 200ms, %d were not answered with 504:\n%s", rounds*parallel, len(wrong), strings.Join(wrong, "\n"))
 	}
 }
 

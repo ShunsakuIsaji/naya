@@ -18,6 +18,10 @@ const (
 	forwardBatch   = "\"%DUMMY_EXE%\" %*\r\n"
 	forwardByParts = "\"%DUMMY_EXE%\" \"%~1\" \"%~2\" \"%~3\" \"%~4\"\r\n"
 	forwardPS      = "& $env:DUMMY_EXE @args\r\nexit $LASTEXITCODE\r\n"
+	// Scripts that use a command such as New-Object took over 20 s per run on the
+	// CI machine, others 0.3 s, probably because PowerShell searches all installed
+	// modules for it. TestWIN04_Interpreters still relies on that search.
+	importUtility = "Import-Module \"$PSHOME\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1\"\r\n"
 )
 
 // newScript writes a script next to the dummy. Every script first leaves a
@@ -116,7 +120,7 @@ func TestWIN04_ScriptsGetOneArgument(t *testing.T) {
 func TestWIN04_PowerShellReportsItsArguments(t *testing.T) {
 	t.Parallel()
 	d := newDummy(t, "tool")
-	const utf8 = "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false\r\n"
+	const utf8 = importUtility + "[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false\r\n"
 	list := newScript(t, d, "list.ps1", utf8+"[Console]::Out.Write((ConvertTo-Json -Compress -InputObject @{args = @($args)}))\r\n")
 	named := newScript(t, d, "named.ps1", "") // param must come first, so the common beginning is not used
 	if err := os.WriteFile(named, []byte("param([string]$First, [string]$Value, [string]$Last)\r\n"+utf8+
@@ -276,7 +280,7 @@ func TestWIN10_ScriptExitCodeAndEncoding(t *testing.T) {
 	shiftJIS := []byte("{\"v\":\"\x93\xfa\x96\x7b\"}")
 	raw := M{"stdout_b64": base64.StdEncoding.EncodeToString(shiftJIS)}
 	const write = "$b = [Convert]::FromBase64String('BASE64')\r\n$s = [Console]::OpenStandardOutput()\r\n$s.Write($b, 0, $b.Length)\r\n$s.Flush()\r\n"
-	const utf8 = "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\r\n"
+	const utf8 = importUtility + "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false\r\n"
 	type script struct {
 		name, body string
 		b          M
