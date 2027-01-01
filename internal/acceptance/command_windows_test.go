@@ -293,10 +293,16 @@ func TestCLI06_NoDefaultCurrentDirectory(t *testing.T) {
 				d := newDummy(t, "tool")
 				c := config(cliOp("run", "/run", d.exe, A{}, d.env(M{"stdout": "{}"}), nil))
 				setPath(c, "operations.0.cli.credentials", credentials)
-				p := start(t, c, options{env: naya})
+				// baseEnviron makes a new HOME each time, so naya and the
+				// expectation must share one.
+				penv := baseEnviron(t)
+				for k, v := range naya {
+					penv[k] = v
+				}
+				p := start(t, c, options{env: penv})
 				wantOK(t, p.get(t, "/run"))
 				got := d.only(t).Env
-				want := expectedEnviron(t, credentials, naya, got)
+				want := expectedEnviron(t, credentials, penv, got)
 				want["DUMMY"] = d.behavior(M{"stdout": "{}"})
 				wantEnv(t, got, want)
 				if v := envValues(got, noCurrentDirectory); !slices.Equal(v, []string{"1"}) {
