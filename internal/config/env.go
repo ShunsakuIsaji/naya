@@ -64,7 +64,7 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 				fail("%s: cli.env: %s is set twice, as names are not case-sensitive", o.ID, e.Name)
 			}
 			if slices.ContainsFunc(reservedEnv, func(name string) bool { return sameEnvName(name, e.Name) }) {
-				fail("%s: cli.env: %s is controlled by credentials", o.ID, e.Name)
+				fail("%s: cli.env: %s is controlled by naya and cannot be set", o.ID, e.Name)
 			}
 			v := e.Value
 			if e.Secret != nil {

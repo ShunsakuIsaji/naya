@@ -76,111 +76,481 @@ Human / AI Agent
 
 ## Usage
 
-Go 1.27.5以降でビルドする。生成されるのは単一のバイナリである。
+Go 1.27.5以降が必要である。動作環境はLinuxとWindows（x64）で、macOSは開発用途に限る。公開できるのは読み取り専用の操作とGETだけである。
 
+### 最初の呼び出し
+
+最初の例は、ビルドに使った `go` コマンドをAPIにする。外部サービスも認証情報も使わず、どのOSでも同じ設定で動く。コマンドが2つ並ぶ箇所は、`./naya` の方がLinuxとmacOSのシェル、`.\naya.exe` の方がWindowsのPowerShellである。
+
+1\. リポジトリのルートでビルドする。単一のバイナリができる。
+
+<!-- run: sh build -->
 ```bash
 go build ./cmd/naya
-
-./naya validate -c examples/naya.yaml              # 設定の構造だけを検査する
-./naya validate -c examples/naya.yaml --check-env  # 環境変数とcommandの解決も検査する
-./naya openapi -c examples/naya.yaml               # OpenAPI 3.1を標準出力に出す
-./naya serve -c examples/naya.yaml [--debug]       # 全検査の後に起動する
 ```
 
-`serve` と `--check-env` には、設定が参照する環境変数とコマンドが必要である。[設定例](examples/naya.yaml) では `DEVICE_API_TOKEN` とAWS CLI v2を使う。
+<!-- run: powershell build -->
+```powershell
+go build ./cmd/naya     # naya.exe ができる
+```
 
+2\. 次の内容を、UTF-8で `hello.yaml` として保存する。
+
+<!-- file: hello.yaml -->
+```yaml
+version: "1"
+
+server:
+  listen: "127.0.0.1:8080"
+  auth: none
+
+operations:
+  - id: get_go_version
+    description: Show the installed Go version
+    route: {method: GET, path: /go/version}
+    read_only: true
+    timeout: 30s
+
+    input:                      # 入力なし
+      type: object
+      additionalProperties: false
+      properties: {}
+
+    cli:
+      command: go
+      credentials: ambient      # goがホームディレクトリの設定を読むため
+      args: [env, -json, GOVERSION, GOOS, GOARCH]
+
+    response:
+      format: json
+      extract: "{version: .GOVERSION, os: .GOOS, arch: .GOARCH}"
+
+    output:
+      type: object
+      required: [version, os, arch]
+      additionalProperties: false
+      properties:
+        version: {type: string}
+        os: {type: string}
+        arch: {type: string}
+```
+
+3\. 設定を検査する。`validate` は設定の構造だけを見る。`--check-env` を付けると、環境変数があるかと `command` が見つかるかも調べる。
+
+<!-- run: sh validate -->
 ```bash
-export DEVICE_API_TOKEN=...
-./naya serve -c examples/naya.yaml
+./naya validate -c hello.yaml
+./naya validate -c hello.yaml --check-env
+```
 
+<!-- run: powershell validate -->
+```powershell
+.\naya.exe validate -c hello.yaml
+.\naya.exe validate -c hello.yaml --check-env
+```
+
+4\. 起動する。止めるまで動き続ける。
+
+<!-- run: sh serve -->
+```bash
+./naya serve -c hello.yaml
+```
+
+<!-- run: powershell serve -->
+```powershell
+.\naya.exe serve -c hello.yaml
+```
+
+5\. 別のターミナルから呼び出す。`/openapi.json` は、エージェントに渡せるOpenAPI 3.1の定義である。
+
+<!-- run: sh call -->
+```bash
+curl http://127.0.0.1:8080/go/version
 curl http://127.0.0.1:8080/openapi.json
+```
+
+<!-- run: powershell call -->
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/go/version
+Invoke-RestMethod http://127.0.0.1:8080/openapi.json | ConvertTo-Json -Depth 20
+```
+
+`curl` では `{"arch":"amd64","os":"linux","version":"go1.27.5"}` のような結果が返る。OpenAPIは、起動せずに `naya openapi -c hello.yaml` でも出力できる。
+
+6\. 終了は、`serve` のターミナルでCtrl+Cを押す（LinuxではSIGTERM、WindowsではCtrl+Breakも使える）。新しい受付を止め、実行中の操作を最大10秒待つ。Windowsでコンソールのウィンドウを閉じると、その途中で打ち切られることがある。設定を変えたら起動し直す。
+
+### CLIを公開する
+
+入力を `{{name}}` で引数に渡し、JSON出力から必要な項目だけを返す例である。シェルは介さない。
+
+<!-- file: cli.yaml -->
+```yaml
+version: "1"
+
+server:
+  listen: "127.0.0.1:8080"
+  auth: none
+
+operations:
+  - id: get_go_package
+    description: Describe a package of the Go standard library
+    route: {method: GET, path: /go/package}
+    read_only: true
+    timeout: 30s
+
+    input:
+      type: object
+      required: [name]          # すべての入力を必須にする
+      additionalProperties: false
+      properties:
+        name:                   # パスにないので、クエリ ?name=... から取る
+          type: string
+          pattern: "^[a-z0-9]+(/[a-z0-9]+)*$"
+          maxLength: 64
+
+    cli:
+      command: go
+      credentials: ambient
+      args: [list, "-json=ImportPath,Doc", "{{name}}"]
+
+    response:
+      format: json
+      extract: "{package: .ImportPath, summary: .Doc}"
+
+    output:
+      type: object
+      required: [package, summary]
+      additionalProperties: false
+      properties:
+        package: {type: string}
+        summary: {type: string}
+```
+
+<!-- run: sh serve-cli -->
+```bash
+./naya serve -c cli.yaml
+```
+
+<!-- run: sh call-cli -->
+```bash
+curl "http://127.0.0.1:8080/go/package?name=net/http"
+```
+
+<!-- run: powershell serve-cli -->
+```powershell
+.\naya.exe serve -c cli.yaml
+```
+
+<!-- run: powershell call-cli -->
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8080/go/package?name=net/http"
+```
+
+`name=-h` は `pattern` に合わないので、`go` を実行せずに400を返す。AWS CLIの例は [examples/naya.yaml](examples/naya.yaml) にある。
+
+### HTTP APIを公開する
+
+`https://api.example.com/devices/dev-1?view=summary` が `{"data": {"id": "dev-1", "status": "online", "owner": "..."}}` を返すとする。次の設定は、トークンを付けて呼び出し、`id` と `status` だけを返す。`base_url` は自分のAPIに置き換える。
+
+<!-- file: http.yaml -->
+```yaml
+version: "1"
+
+server:
+  listen: "127.0.0.1:8080"
+  auth: none
+
+operations:
+  - id: get_device
+    description: Retrieve device information
+    route: {method: GET, path: "/devices/{device_id}"}
+    read_only: true
+    timeout: 10s
+
+    input:
+      type: object
+      required: [device_id]
+      additionalProperties: false
+      properties:
+        device_id:
+          type: string
+          pattern: "^[a-zA-Z0-9_-]+$"
+          maxLength: 64
+
+    http:
+      method: GET
+      base_url: https://api.example.com
+      path: /devices/{{device_id}}
+      query: {view: summary}
+      credentials:
+        bearer: {secret_env: DEVICE_API_TOKEN}    # 値ではなく環境変数の名前
+
+    response:
+      format: json
+      extract: ".data | {id, status}"
+
+    output:
+      type: object
+      required: [id, status]
+      additionalProperties: false
+      properties:
+        id: {type: string}
+        status: {type: string}
+```
+
+<!-- run: sh serve-http -->
+```bash
+export DEVICE_API_TOKEN="replace-with-your-token"
+./naya serve -c http.yaml
+```
+
+<!-- run: sh call-http -->
+```bash
 curl http://127.0.0.1:8080/devices/dev-1
 ```
 
-- 成功は200で、抽出結果をそのまま返す。失敗は `{"error": {"code": ..., "message": ..., "request_id": ...}}` の形で、2xx以外で返す。
-- 起動時ログには、待ち受けアドレス（`address`）、`ambient` に依存する操作（`ambient_operations`）、CLI操作ごとに解決した `command` の絶対パス（`commands`）を示す。
-- ログはJSON Linesでstderrに出力する。`--debug` では、失敗したCLIのstderrの先頭も記録する。`ambient` の認証情報は検出できないため、通常は使わない。
-- 終了コードは、成功が0、設定や環境の誤りが1、使い方の誤りが2である。
-- SIGTERMかSIGINTで受付を止め、10秒の猶予後に残りの実行を終了する。Windowsでは次節を参照。
-
-MVPは読み取り専用の操作とGETのみに対応する。動作環境はLinuxとWindows（x64）で、macOSは開発用途に限る。
-
-## Windows
-
-Windows 11とWindows Server 2022以降のx64に対応する。
-
+<!-- run: powershell serve-http -->
 ```powershell
-go build ./cmd/naya     # naya.exe ができる
-
-$env:DEVICE_API_TOKEN = "..."
-.\naya.exe validate -c examples\naya.yaml --check-env
-.\naya.exe serve -c examples\naya.yaml
-
-# 別のPowerShellから
-curl.exe http://127.0.0.1:8080/devices/dev-1
+$env:DEVICE_API_TOKEN = "replace-with-your-token"
+.\naya.exe serve -c http.yaml
 ```
 
-### 終了
+<!-- run: powershell call-http -->
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/devices/dev-1
+```
 
-- Ctrl+CかCtrl+Breakで受付を止め、10秒の猶予後に残りの実行を終了する。
-- コンソールのウィンドウを閉じた場合も同じ手順を始めるが、Windowsが猶予の途中でnayaを打ち切ることがある。実行中の操作を完了させたい場合はCtrl+Cを使う。
-- naya自身が強制終了された場合も、実行中のCLIとその子孫プロセスは終了する。
+### 認証の選び方
 
-### `command`
+`credentials` は、nayaから外部への認証である。操作ごとに必ず書く。
 
-- コマンド名か、`C:\...` のような絶対パスを書く。YAMLでは引用符なしか単一引用符で書く（二重引用符の中の `\` はエスケープになる）。
-- 名前は `PATH` から探す。カレントディレクトリからは探さない。
-- `.exe` と `.com` は拡張子を省ける。スクリプトは `tool.cmd` のように拡張子まで書く。
+| 種類 | 値 | 選ぶとき |
+|---|---|---|
+| CLI | `ambient` | `aws` のように、起動ユーザーのログイン状態やホームの設定を使う。`secret_env` とは併用できない |
+| CLI | `explicit` | 認証が不要か、必要な値を `env` ですべて渡す。ホームの設定に依存させない |
+| HTTP | `none` | 認証のいらないAPI |
+| HTTP | `bearer` | `Authorization: Bearer ...` で認証するAPI |
+| HTTP | `header` | `X-API-Key` など独自のヘッダーで認証するAPI。`header: {name: X-API-Key, secret_env: NAME}` と書く |
 
-`naya validate` は、どのOSでも同じ結果になるように設定の構造だけを検査する。`command` の解決と、次の環境変数の規則は `--check-env` と `serve` で検査する。
+どちらのCLIの設定でも、他の環境変数は自動では渡らない。必要なものは `env` に `{value: ...}`、`{from_env: NAME}`、`{secret_env: NAME}` で書く。
 
-### `credentials` と環境変数
+`server.auth` は逆向きで、利用者からnayaへの認証である。`none` は自分だけが使うマシンのlocalhostで選ぶ。共用マシンやlocalhost以外での待ち受けでは `auth: {bearer: {secret_env: NAYA_TOKEN}}` とし（トークンは16バイト以上）、利用者は `Authorization: Bearer ...` を付けて呼ぶ。
 
-どちらの場合も、プログラムの動作に必要な `SystemRoot`、`TEMP`、`ProgramFiles` などを渡す。一覧は [SPEC.md](SPEC.md) §7.4にある。
+## Windowsのスクリプト
 
-- `ambient` — さらに `HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`APPDATA`、`LOCALAPPDATA`、`USERNAME`、`PATH` を渡す。
-- `explicit` — `HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA` を存在しないパスにし、`PATH` の既定値を `System32` とWindowsのディレクトリにする。
+Windows 11とWindows Server 2022以降のx64に対応する。スクリプトの `command` は、`device.cmd` のように**拡張子まで**書く。YAMLのパスは引用符なしか単一引用符で書く（二重引用符の中の `\` はエスケープになる）。
 
-`env` では、`HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`APPDATA`、`LOCALAPPDATA` を指定できない。名前の大文字と小文字は区別しないので、`Path` と `PATH` を両方書くと起動エラーになる。
+> [!WARNING]
+> バッチファイルでは、引数を必ず **`"%~1"`** と書く（2番目は `"%~2"`）。`%~1`、`%1`、`"%1"` では、nayaが許可した値でも引数が分かれたり、**別の命令が実行されたり**する。nayaはこれを防げない。
 
-### スクリプト
+良い例。`C:\naya\device.cmd` として保存する。
 
-`.cmd` と `.bat` はシステムの `cmd.exe`、`.ps1` はWindows PowerShell 5.1で実行する。命令として解釈される文字を防ぐため、次の入力値は `pattern` が許していても400になる。この制約はOpenAPIにも現れる。
+<!-- file: device.cmd -->
+```bat
+@echo off
+chcp 65001 >nul
+if "%~1"=="dev-0" exit /b 3
+echo {"id":"%~1","status":"online"}
+exit /b 0
+```
+
+悪い例。値が `1==1 calc` なら、比較ではなく `calc` の実行になる。
+
+<!-- bad: device-bad.cmd -->
+```bat
+@echo off
+if %~1==dev-0 exit /b 3
+```
+
+PowerShellの例。サービスの状態を返す。`C:\naya\service.ps1` として保存する。
+
+<!-- file: service.ps1 -->
+```powershell
+param([string]$Name)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+$service = Get-Service -Name $Name
+[ordered]@{ name = $service.Name; status = "$($service.Status)" } | ConvertTo-Json -Compress
+exit 0
+```
+
+2つのスクリプトを公開する設定は次のとおり。`.bat` は `.cmd` と同じ扱いで、`.ps1` はWindows PowerShell 5.1で動く。
+
+<!-- file: scripts.yaml -->
+```yaml
+version: "1"
+
+server:
+  listen: "127.0.0.1:8080"
+  auth: none
+
+operations:
+  - id: get_device
+    description: Show the status of a device
+    route: {method: GET, path: "/devices/{id}"}
+    read_only: true
+    timeout: 10s
+    input:
+      type: object
+      required: [id]
+      additionalProperties: false
+      properties:
+        id: {type: string, pattern: "^[a-zA-Z0-9_-]+$", maxLength: 64}
+    cli:
+      command: C:\naya\device.cmd
+      credentials: explicit
+      args: ["{{id}}"]
+    response: {format: json, extract: "{id, status}"}
+    output:
+      type: object
+      required: [id, status]
+      additionalProperties: false
+      properties:
+        id: {type: string}
+        status: {type: string}
+
+  - id: get_service
+    description: Show the status of a Windows service
+    route: {method: GET, path: "/services/{name}"}
+    read_only: true
+    timeout: 60s                # PowerShellは起動に時間がかかることがある
+    input:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: {type: string, pattern: "^[a-zA-Z0-9_]+$", maxLength: 64}
+    cli:
+      command: C:\naya\service.ps1
+      credentials: explicit
+      args: [-Name, "{{name}}"]
+    response: {format: json, extract: "{name, status}"}
+    output:
+      type: object
+      required: [name, status]
+      additionalProperties: false
+      properties:
+        name: {type: string}
+        status: {type: string}
+```
+
+<!-- run: powershell serve-scripts -->
+```powershell
+.\naya.exe serve -c scripts.yaml
+```
+
+<!-- run: powershell call-scripts -->
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/devices/dev-1
+Invoke-RestMethod http://127.0.0.1:8080/services/EventLog
+```
+
+PowerShell 7で動かす場合は、`pwsh` を `command` にし、スクリプトは引数で渡す。
+
+<details>
+<summary>pwsh.yaml と実行例</summary>
+
+<!-- file: pwsh.yaml -->
+```yaml
+version: "1"
+
+server:
+  listen: "127.0.0.1:8080"
+  auth: none
+
+operations:
+  - id: get_service
+    description: Show the status of a Windows service
+    route: {method: GET, path: "/services/{name}"}
+    read_only: true
+    timeout: 60s
+    input:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: {type: string, pattern: "^[a-zA-Z0-9_]+$", maxLength: 64}
+    cli:
+      command: pwsh
+      credentials: explicit
+      args: [-NoProfile, -File, 'C:\naya\service.ps1', -Name, "{{name}}"]
+    response: {format: json, extract: "{name, status}"}
+    output:
+      type: object
+      required: [name, status]
+      additionalProperties: false
+      properties:
+        name: {type: string}
+        status: {type: string}
+```
+
+<!-- run: powershell serve-pwsh -->
+```powershell
+.\naya.exe serve -c pwsh.yaml
+```
+
+<!-- run: powershell call-pwsh -->
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/services/EventLog
+```
+
+</details>
+
+### スクリプトを書くときの規則
+
+- **終了コード** — 0だけが成功になる。別のプログラムを呼ぶ場合は、その直後に、バッチでは `exit /b %ERRORLEVEL%`、PowerShellでは `exit $LASTEXITCODE` と書く。PowerShellでは `$ErrorActionPreference = 'Stop'` も書く。ないと、失敗しても0で終わることがある。
+- **出力** — UTF-8に限る。例のように `chcp 65001` か `[Console]::OutputEncoding` で設定する。
+- **JSON** — バッチは値をエスケープしない。例のように `pattern` で `"` や `\` を除くか、`format: text` を使う。PowerShellでは `ConvertTo-Json -Compress` を使う。
+- **ファイルの文字コード** — Windows PowerShell 5.1は、BOMのないUTF-8をANSIとして読む。`.ps1` に日本語を書くなら、BOM付きUTF-8で保存する。
+- **PowerShellの引数** — `-Name` と `"{{name}}"` を別の引数にする。`-Name:{{name}}` とつなげると、値が空になりうる場合に起動エラーになる。
+- **実行ポリシー** — nayaは変更も回避もしない。`Get-ExecutionPolicy -List` で確認し、変えるかどうかは組織の方針に従って自分で決める。禁止されていれば `EXECUTION_FAILED` になる。
+
+次の入力値は、`pattern` が許していても400になる。この制約はOpenAPIにも現れる。
 
 | 拡張子 | 拒否する値 |
 |---|---|
 | `.cmd`、`.bat` | `"` `%` `!` `^` `&` `\|` `<` `>` を含む値、`\` で終わる値 |
 | `.ps1` | `"` を含む値、`\` で終わる値、引数の先頭で `–` `—` `―` から始まる値 |
+| 共通（CLI全般） | 制御文字を含む値、引数の先頭で `-` から始まる値 |
 
-設定に書いた固定の引数にも同じ種類の制限があり、違反は起動エラーになる。バッチファイルでは、固定の引数とバッチファイルのパスに改行がある場合も起動エラーになる。
+設定に書く固定の引数にも似た制限があり、違反は起動エラーになる。**`pwsh` では `.ps1` の行の制約が自動では加わらず、`-Name:{{name}}` も起動エラーにならない**ので、`pattern` で絞る。
 
-バッチファイルでは、引数を必ず `"%~1"` と書く。それ以外の書き方では、値が命令として解釈されないことを保証しない。`if %~1==x`、`for %%i in (%~1)`、条件が偽の `if` の括弧のブロックの中の `%~1`、`"%1"`（引用符が二重になる）では、許可される文字だけの値でも別の命令が実行されることを確認している。
+### その他の注意
 
-```bat
-@echo off
-chcp 65001 >nul
-tool.exe --id "%~1"
-exit /b %ERRORLEVEL%
-```
+詳しくは [SPEC.md](SPEC.md) §7.4を参照。
 
-PowerShellでは、`-Id:{{id}}` のように名前と値をつなげず、`-Id` と `"{{id}}"` を別の引数にする。つなげた書き方は、値が空になりうる場合、後に続く引数の有無によらず起動エラーになる。値が空だと `-Id:` という名前だけが残り、後に引数があればそれが値として取り込まれ、最後の引数であれば引数そのものが失われるためである。
+- **環境変数** — `SystemRoot` や `TEMP` など動作に必要なものは常に渡す。`explicit` では `USERPROFILE` などを存在しないパスにし、`PATH` を `System32` とWindowsのディレクトリに絞る。
+- **プログラムの検索** — `NoDefaultCurrentDirectoryInExePath=1` を常に渡すので、バッチから呼ぶプログラムは作業ディレクトリからは探されない。`PATH` に置くか、絶対パスで書く。
+- **コンソール** — 非表示の専用コンソールで動き、標準入力は閉じている。入力を待つスクリプトは使えない。
+- **コードページ** — 引数をシステムのコードページで受け取るプログラムでは、全角の `＂` や `－` が `"` や `-` に変わり、引数が分かれることがある。`pattern` でASCIIに絞る。
+- **空の引数** — PowerShell 5.1は、別のプログラムを呼ぶときに空文字の引数を落とす。
+- **長さ** — バッチファイルでは、コマンドライン全体が8191文字を超えると `EXECUTION_FAILED` になる。
 
-また、エラーで止まるようにし、呼び出したプログラムの終了コードを返す。何もしないと、途中で失敗しても終了コード0で終わり、成功とみなされることがある。
+## Troubleshooting
 
-```powershell
-param([string]$Id)
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
-tool.exe --id $Id
-exit $LASTEXITCODE
-```
+失敗は2xx以外で、`{"error": {"code": ..., "message": ..., "request_id": ...}}` の形で返る。コードの全一覧は [SPEC.md](SPEC.md) §9にある。
 
-- 引数をシステムのコードページに変換して受け取るプログラムでは、全角の `＂` や `－` などがASCIIの `"` や `-` に変わり、引数が分かれる可能性がある（未実測）。そのようなプログラムに渡す値は、`pattern` でASCIIに絞る。スクリプトを介さない場合も同じである。
-- 出力はUTF-8に限る。他の文字コードは変換せず、失敗（`EXTRACTION_FAILED`）になる。
-- PowerShellの実行ポリシーは変更しない。ポリシーが `.ps1` を禁止していれば `EXECUTION_FAILED` になる。
-- PowerShell 5.1は、スクリプトから別のプログラムを呼ぶときに空文字の引数を落とす。
-- PowerShell 7を使う場合は、`command: pwsh` とし、`args` に `-NoProfile`、`-File`、スクリプトのパスを書く。この場合、上の表の制約は自動では加わらず、`-Id:{{id}}` のようにつなげた引数も起動エラーにならない。値を `pattern` で絞り、`-名前:{{x}}` の形を避ける。
-- 長すぎる引数（バッチファイルでは全体で約8000文字）は `EXECUTION_FAILED` になる。
+| 症状 | 主な原因 | 直し方 |
+|---|---|---|
+| 起動エラー: `command` を解決できない | `PATH` にない。Windowsで拡張子がない | `--check-env` で確かめ、絶対パスか拡張子まで書く |
+| 起動エラー: 環境変数がない | `secret_env` や `from_env` の変数が未設定。秘密が短すぎる | `serve` と同じターミナルで設定する。秘密は8バイト以上にする |
+| 起動エラー: スキーマ、YAML | `maxLength` や `pattern` の不足、未定義の項目、引用符のない `10` など | 表示された位置を直す |
+| 400 `INVALID_INPUT` | 入力の不足、`pattern` 違反、未定義のクエリ | `details` の `field` と `rule` を見る。`rule` が `not` なら、上の表などの禁止文字である |
+| 401 `UNAUTHORIZED` | `server.auth` のトークンがないか違う | `Authorization: Bearer ...` を付ける |
+| 403 `FORBIDDEN` | Webページからの呼び出し、`Host` の不一致 | `curl` などから、`127.0.0.1` か `localhost` と待ち受けポートで直接呼ぶ |
+| 502 `EXECUTION_FAILED` | 終了コードが0でない、起動できない、実行ポリシー | `details.exit_code` を見て、同じコマンドを手で実行する |
+| 502 `EXTRACTION_FAILED` | 出力が空、JSONでない、UTF-8でない。抽出結果が1個でない | 実際の出力と `format`、`extract` を比べる |
+| 502 `INVALID_OUTPUT` | 抽出結果が `output` に合わない。応答に秘密が含まれる | `output` の型と `required` を見直す |
+| 502 `UPSTREAM_ERROR` | 外部APIが2xx以外を返した（リダイレクトを含む） | `details.upstream_status` を見る。401や403なら `credentials` を確かめる |
+| 502 `UPSTREAM_UNREACHABLE` | DNS、接続、TLSの失敗 | `base_url` と通信経路を確かめる。プロキシの環境変数は使われない |
+| 503 `OVERLOADED` | 同時実行数の上限 | 後で呼び直すか、`max_concurrency` を増やす |
+| 504 `EXECUTION_TIMEOUT` | `timeout` の超過、入力待ち | 手で実行して時間を測り、`timeout`（最大5分）を延ばす |
+
+ログはJSON Linesでstderrに出る。応答の `request_id`（`X-Request-Id` ヘッダーと同じ）で該当する行を探す。起動時のログには、待ち受けアドレスと、解決した `command` の絶対パスがある。
+
+CLIの失敗の理由が分からないときは、`naya serve -c ... --debug` で起動すると、失敗したCLIのstderrの先頭もログに残る。`ambient` の認証情報がstderrに出てもnayaは検出できないので、調査のときだけ使い、ログを共有する前に中身を確かめる。
+
+`naya` の終了コードは、成功が0、設定や環境の誤りが1、使い方の誤りが2である。
 
 ## What naya does not guarantee
 

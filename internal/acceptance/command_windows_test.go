@@ -1,10 +1,15 @@
 package acceptance
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // wantStartupError checks that naya does not start with c, that --check-env
@@ -46,7 +51,7 @@ func TestWIN08_CommandsThatAreNotResolved(t *testing.T) {
 	}
 	for _, path := range []string{
 		filepath.Join(work, "here.exe"), filepath.Join(work, "sub", "here.exe"), filepath.Join(work, "both.exe"),
-		filepath.Join(onPath, "both.exe"), filepath.Join(onPath, "two.exe"),
+		filepath.Join(onPath, "both.exe"), filepath.Join(onPath, "two.exe"), filepath.Join(onPath, "old.com"),
 	} {
 		placeDummy(t, path)
 	}
@@ -104,6 +109,7 @@ func TestWIN08_CommandsThatAreNotResolved(t *testing.T) {
 	}
 	for name, c := range map[string]struct{ command, exe string }{
 		"exe_by_name": {"both", filepath.Join(onPath, "both.exe")}, "exe_with_extension": {"both.exe", filepath.Join(onPath, "both.exe")},
+		"com_by_name": {"old", filepath.Join(onPath, "old.com")}, "com_with_extension": {"old.com", filepath.Join(onPath, "old.com")},
 		"exe_before_cmd": {"two", filepath.Join(onPath, "two.exe")}, "absolute": {d.exe, d.exe},
 		"absolute_without_extension": {strings.TrimSuffix(d.exe, ".exe"), d.exe}, "absolute_with_slashes": {filepath.ToSlash(d.exe), d.exe},
 	} {
@@ -234,10 +240,20 @@ func TestWIN09_EnvironmentNames(t *testing.T) {
 	}
 	for _, credentials := range []string{"explicit", "ambient"} {
 		for _, n := range []string{"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
-			"Home", "home", "UserProfile", "HomeDrive", "homepath", "AppData", "LocalAppData"} {
+			"Home", "home", "UserProfile", "HomeDrive", "homepath", "AppData", "LocalAppData",
+			noCurrentDirectory, strings.ToLower(noCurrentDirectory), strings.ToUpper(noCurrentDirectory)} {
 			t.Run(credentials+"_forbidden_"+n, func(t *testing.T) {
 				t.Parallel()
 				wantStartupError(t, cfg(credentials, n), "", nil, "env", n)
+			})
+		}
+		// Not even the value that naya gives, nor one that is copied.
+		for form, v := range map[string]M{"same_value": {"value": "1"}, "from_env": {"from_env": "SOURCE_VAR"}} {
+			t.Run(credentials+"_forbidden_"+noCurrentDirectory+"_"+form, func(t *testing.T) {
+				t.Parallel()
+				c := cfg(credentials)
+				setPath(c, "operations.0.cli.env."+noCurrentDirectory, v)
+				wantStartupError(t, c, "", map[string]string{"SOURCE_VAR": "1"}, "env", noCurrentDirectory)
 			})
 		}
 		for _, pair := range [][]string{{"Path", "PATH"}, {"Foo", "FOO"}, {"a", "A"}, {"Temp", "TEMP"}, {"foo_Bar1", "FOO_bar1"}} {
@@ -258,6 +274,140 @@ func TestWIN09_EnvironmentNames(t *testing.T) {
 				if got := envValues(own.only(t).Env, n); len(got) != 1 || got[0] != "value-of-"+n {
 					t.Errorf("%s = %q, want the configured value once", n, got)
 				}
+			}
+		})
+	}
+}
+
+// SPEC §7.4, CLI-06 and CLI-07: the child gets 1, and gets it once, whatever
+// naya has under this name.
+func TestCLI06_NoDefaultCurrentDirectory(t *testing.T) {
+	t.Parallel()
+	for _, credentials := range []string{"ambient", "explicit"} {
+		for form, naya := range map[string]map[string]string{
+			"missing": {}, "same": {noCurrentDirectory: "1"}, "other_value": {noCurrentDirectory: "other"}, "empty": {noCurrentDirectory: ""},
+			"lower_case": {strings.ToLower(noCurrentDirectory): "0"}, "upper_case": {strings.ToUpper(noCurrentDirectory): "0"},
+		} {
+			t.Run(credentials+"_"+form, func(t *testing.T) {
+				t.Parallel()
+				d := newDummy(t, "tool")
+				c := config(cliOp("run", "/run", d.exe, A{}, d.env(M{"stdout": "{}"}), nil))
+				setPath(c, "operations.0.cli.credentials", credentials)
+				p := start(t, c, options{env: naya})
+				wantOK(t, p.get(t, "/run"))
+				got := d.only(t).Env
+				want := expectedEnviron(t, credentials, naya, got)
+				want["DUMMY"] = d.behavior(M{"stdout": "{}"})
+				wantEnv(t, got, want)
+				if v := envValues(got, noCurrentDirectory); !slices.Equal(v, []string{"1"}) {
+					t.Errorf("%s = %q, want 1 once", noCurrentDirectory, v)
+				}
+			})
+		}
+	}
+}
+
+// inRoot creates files in the working directory of every CLI, the root of the
+// drive of Windows, and removes them at the end.
+//
+// Creating files there needs an administrator, which the CI runner is. On CI, a
+// failure therefore fails the test. Elsewhere, a refusal by the system says
+// nothing about naya, so it is logged and ok is false; the values of the
+// variable are still checked by CLI-06 and CLI-07.
+func inRoot(t *testing.T, files map[string]func(path string) error) (ok bool) {
+	t.Helper()
+	const privilegeNotHeld = syscall.Errno(1314) // what an ordinary user gets for a file in the root
+	for name, create := range files {
+		path := filepath.VolumeName(systemRoot()) + `\` + name
+		t.Cleanup(func() {
+			// The image of a process that has just ended may be in use a little longer.
+			deadline := time.Now().Add(10 * time.Second)
+			for {
+				err := os.Remove(path)
+				if err == nil || errors.Is(err, fs.ErrNotExist) {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Errorf("%s is left behind: %v", path, err)
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		})
+		err := create(path)
+		if os.Getenv("CI") == "" && (errors.Is(err, fs.ErrPermission) || errors.Is(err, privilegeNotHeld)) {
+			t.Logf("NOT CHECKED: this user cannot create files in the working directory of a CLI: %v", err)
+			return false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return true
+}
+
+// SPEC §7.4: a batch file that calls a program by its name does not get one
+// from the working directory.
+func TestWIN08_BatchFilesDoNotSearchTheWorkingDirectory(t *testing.T) {
+	t.Parallel()
+	d := newDummy(t, "tool")
+	exe, script := unique("naya-test-exe-"), unique("naya-test-cmd-")
+	if !inRoot(t, map[string]func(string) error{
+		exe + ".exe": func(path string) error {
+			b, err := os.ReadFile(dummyBin)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(path, b, 0o700)
+		},
+		script + ".cmd": func(path string) error {
+			return os.WriteFile(path, []byte("@echo off\r\n\"%DUMMY_EXE%\" from-root\r\n"), 0o700)
+		},
+	}) {
+		return
+	}
+	root := filepath.VolumeName(systemRoot()) + `\`
+	const after = "\r\n\"%DUMMY_EXE%\" after\r\n"
+	// This shows that the variable alone keeps cmd.exe from finding the files.
+	const search = "set " + noCurrentDirectory + "=\r\n"
+	cases := map[string]struct {
+		body string
+		want []string // the last argument of each program that ran
+	}{
+		"exe":               {exe + " from-root" + after, []string{"after"}},
+		"exe_extension":     {exe + ".exe from-root" + after, []string{"after"}},
+		"exe_call":          {"call " + exe + " from-root" + after, []string{"after"}},
+		"exe_block":         {"if 1==1 (\r\n" + exe + " from-root\r\n)" + after, []string{"after"}},
+		"cmd":               {script + after, []string{"after"}},
+		"cmd_extension":     {script + ".cmd" + after, []string{"after"}},
+		"cmd_call":          {"call " + script + after, []string{"after"}},
+		"control_exe_path":  {"\"" + root + exe + ".exe\" from-root" + after, []string{"from-root", "after"}},
+		"control_cmd_path":  {"call \"" + root + script + ".cmd\"" + after, []string{"from-root", "after"}},
+		"control_exe_unset": {search + exe + " from-root" + after, []string{"from-root", "after"}},
+		"control_cmd_unset": {search + "call " + script + after, []string{"from-root", "after"}},
+	}
+	var ops []M
+	for id, c := range cases {
+		for _, ext := range []string{".cmd", ".bat"} {
+			op := scriptOp(id+"_"+ext[1:], newScript(t, d, id+ext, c.body), A{}, d.scriptEnv(M{"stdout": "{}"}), nil)
+			op["response"] = M{"format": "text", "extract": "{}"}
+			ops = append(ops, op)
+		}
+	}
+	p := start(t, config(ops...), options{debug: true})
+	for _, op := range ops {
+		id := op["id"].(string)
+		t.Run(id, func(t *testing.T) {
+			before := len(d.starts(t))
+			wantOK(t, slowGet(t, p, "/"+id))
+			var got []string
+			for _, s := range d.starts(t)[before:] {
+				wantRootDirectory(t, s)
+				got = append(got, s.Argv[len(s.Argv)-1])
+				t.Logf("ran %s %q", s.Exe, s.Argv[1:])
+			}
+			if want := cases[id[:strings.LastIndexByte(id, '_')]].want; !slices.Equal(got, want) {
+				t.Errorf("the programs that ran got %q, want %q", got, want)
 			}
 		})
 	}

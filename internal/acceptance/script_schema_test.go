@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -176,6 +177,10 @@ func TestWIN09_InputCannotTakeTheNextPowerShellArgument(t *testing.T) {
 		{"value_enum", "-Id:{{v}}", enum("a", "b"), true},
 		{"value_integer", "-Id:{{v}}", M{"type": "integer", "minimum": 0, "maximum": 9}, true},
 		{"value_then_text", "-Id:{{v}}.txt", str("^.*$"), true},
+		{"colon_after_name", "-{{v}}:", str("^[a-z]+$"), false},
+		{"colon_after_any", "-{{v}}:", str("^.*$"), false},
+		{"two_dashes", "--Id:{{v}}", str("^[a-z]*$"), false},
+		{"empty_before_name", "{{v}}-Id:", str("^[a-z]*$"), false},
 		{"name_any", "-{{v}}", str("^.*$"), false},
 		{"name_any_not_empty", "-{{v}}", text("^.*$", 1), false},
 		{"name_colon_in_class", "-{{v}}", str("^[a-z:]+$"), false},
@@ -211,7 +216,9 @@ func TestWIN09_InputCannotTakeTheNextPowerShellArgument(t *testing.T) {
 		wantArgsRefused(t, "tool.ps1", args, M{"v": str("^[a-z]*$"), "w": str("^[a-z]*$")})
 		wantArgsValid(t, "tool.exe", args, M{"v": str("^[a-z]*$"), "w": str("^[a-z]*$")})
 	})
-	// Here no input decides what the next argument belongs to.
+	// Here no input decides what the next argument belongs to. Whether SPEC §7.4
+	// means a wholly fixed "-Path:" too is not clear: its rule is about the result
+	// of an expansion.
 	t.Run("fixed", func(t *testing.T) {
 		t.Parallel()
 		for _, command := range slices.Concat(powerShellCommands, otherCommands) {
@@ -246,5 +253,119 @@ func TestWIN09_LineBreaksInFixedArguments(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// SPEC §7.4: the rules for fixed arguments hold for the fixed parts of an
+// argument with placeholders too.
+func TestWIN09_FixedPartsAroundPlaceholders(t *testing.T) {
+	t.Parallel()
+	letters := str("^[a-z]+$")
+	in := M{"v": letters, "w": letters}
+	for kind, c := range map[string]struct {
+		commands   []string
+		bad, clean string
+	}{
+		"batch":      {batchCommands, `"%!^&|<>`, `;,=()'@$ ` + "`"},
+		"powershell": {powerShellCommands, `"`, `%!^&|<>;,=()'@$ ` + "`"},
+	} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			try := func(chars string, want func(*testing.T, string, A, M)) {
+				for _, ch := range chars {
+					s := string(ch)
+					for _, arg := range []string{s + "{{v}}", "a" + s + "{{v}}", "{{v}}" + s, "{{v}}" + s + "b", "{{v}}" + s + "{{w}}"} {
+						inputs := M{"v": letters}
+						if strings.Contains(arg, "{{w}}") {
+							inputs = in
+						}
+						want(t, c.commands[0], A{"first", arg, "last"}, inputs)
+						wantArgsValid(t, "tool.exe", A{"first", arg, "last"}, inputs)
+					}
+				}
+			}
+			try(c.bad, wantArgsRefused)
+			try(c.clean, wantArgsValid)
+			for _, command := range c.commands[1:] {
+				wantArgsRefused(t, command, A{"first", `a"{{v}}`, "last"}, M{"v": letters})
+			}
+		})
+	}
+}
+
+// SPEC §7.4: no input may make an argument of a script end with a backslash or,
+// for PowerShell, turn it into "--%".
+func TestWIN09_ArgumentsThatCanExpandToForbiddenOnes(t *testing.T) {
+	t.Parallel()
+	letters, optional := str("^[a-z]+$"), str("^[a-z]*$")
+	enum := func(values ...any) M { return M{"type": "string", "enum": A(values)} }
+	integer := M{"type": "integer", "minimum": 0, "maximum": 9}
+	scripts := slices.Concat(batchCommands[:2], powerShellCommands[:1])
+	for _, c := range []struct {
+		name, arg string
+		in        M
+		commands  []string
+		ok        bool
+	}{
+		{"backslash_last", `{{v}}\`, M{"v": letters}, scripts, false},
+		{"backslash_last_integer", `{{v}}\`, M{"v": integer}, scripts, false},
+		{"backslash_then_empty", `a\{{v}}`, M{"v": optional}, scripts, false},
+		{"backslash_then_any", `C:\dir\{{v}}`, M{"v": str("^.*$")}, scripts, false},
+		{"backslash_then_empty_enum", `a\{{v}}`, M{"v": enum("a", "")}, scripts, false},
+		{"backslash_then_two_empty", `a\{{v}}{{w}}`, M{"v": optional, "w": optional}, scripts, false},
+		{"backslash_then_letters", `a\{{v}}`, M{"v": letters}, scripts, true},
+		{"backslash_then_integer", `a\{{v}}`, M{"v": integer}, scripts, true},
+		{"backslash_then_enum", `a\{{v}}`, M{"v": enum("a", "b")}, scripts, true},
+		{"backslash_then_one_empty", `a\{{v}}{{w}}`, M{"v": optional, "w": letters}, scripts, true},
+		{"backslash_then_text", `a\{{v}}.txt`, M{"v": optional}, scripts, true},
+		{"stop_parsing_then_empty", "--%{{v}}", M{"v": optional}, powerShellCommands, false},
+		{"stop_parsing_after_empty", "{{v}}--%", M{"v": optional}, powerShellCommands, false},
+		{"stop_parsing_around_empty", "--{{v}}%", M{"v": optional}, powerShellCommands, false},
+		{"stop_parsing_percent", "--{{v}}", M{"v": str("^[a-z%]+$")}, powerShellCommands, false},
+		{"stop_parsing_enum", "--{{v}}", M{"v": enum("a", "%")}, powerShellCommands, false},
+		{"stop_parsing_half", "-{{v}}", M{"v": enum("a", "-%")}, powerShellCommands, false},
+		{"stop_parsing_letters", "--{{v}}", M{"v": letters}, powerShellCommands, true},
+		{"stop_parsing_then_letters", "--%{{v}}", M{"v": letters}, powerShellCommands, true},
+		{"stop_parsing_after_letters", "{{v}}--%", M{"v": letters}, powerShellCommands, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			args := A{"first", c.arg, "last"}
+			for _, command := range c.commands {
+				if c.ok {
+					wantArgsValid(t, command, args, c.in)
+				} else {
+					wantArgsRefused(t, command, args, c.in)
+				}
+			}
+			wantArgsValid(t, "tool.exe", args, c.in)
+		})
+	}
+}
+
+// SPEC §7.4: a path of a batch file with a line break is a startup error. No
+// file of Windows can have such a name, and other systems do not run batch
+// files at all, so only the refusal can be seen, not the reason.
+func TestWIN09_LineBreaksInPathsOfBatchFiles(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for name, br := range map[string]string{"lf": "\n", "cr": "\r", "crlf": "\r\n"} {
+		for _, ext := range []string{".cmd", ".bat"} {
+			for form, command := range map[string]string{"directory": filepath.Join(dir, "a"+br+"b", "x"+ext), "file": filepath.Join(dir, "a"+br+"b"+ext), "name": "a" + br + "b" + ext} {
+				t.Run(name+ext+"_"+form, func(t *testing.T) {
+					t.Parallel()
+					cfg := config(cliOp("run_script", "/run", command, A{}, nil, M{}))
+					_, port := prepare(t, cfg)
+					text := mustJSON(cfg) // keeps the line break as it is
+					wantLocated(t, cfg, refused(t, text, port, nil), 0, []string{"command"})
+					code, out, errOut := runCLI(t, nil, "validate", "-c", writeConfig(t, text), "--check-env")
+					if code != 1 {
+						t.Errorf("naya validate --check-env: exit code = %d, want 1\n%s%s", code, out, errOut)
+					}
+					wantLocated(t, cfg, out+errOut, 0, []string{"command"})
+					t.Logf("naya says: %s", strings.TrimSpace(out+errOut))
+				})
+			}
+		}
 	}
 }

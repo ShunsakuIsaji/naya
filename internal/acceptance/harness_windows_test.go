@@ -114,6 +114,10 @@ var commonVariables = []string{"SystemRoot", "SystemDrive", "windir", "ComSpec",
 // userVariables are the further ones of `ambient`.
 var userVariables = []string{"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "USERNAME", "PATH"}
 
+// noCurrentDirectory is always 1 for a child (SPEC §7.4). With it, cmd.exe does
+// not look for programs in the working directory.
+const noCurrentDirectory = "NoDefaultCurrentDirectoryInExePath"
+
 func baseEnviron(t *testing.T) map[string]string {
 	drive, home := filepath.VolumeName(systemRoot()), t.TempDir()
 	env := map[string]string{
@@ -513,7 +517,7 @@ func expectedEnviron(t *testing.T, credentials string, env map[string]string, go
 	for k, v := range env {
 		all[k] = v
 	}
-	want := map[string]string{}
+	want := map[string]string{noCurrentDirectory: "1"} // whatever naya itself has
 	pass := func(names []string) {
 		for _, k := range names {
 			if v, ok := all[k]; ok && v != unset {
@@ -545,6 +549,7 @@ func ambientVariables(t *testing.T) map[string]string {
 		"HOME": home, "USERPROFILE": home + `\profile`, "HOMEDRIVE": "N:", "HOMEPATH": `\home`, "APPDATA": home + `\roaming`,
 		"LOCALAPPDATA": home + `\local`, "USERNAME": "someone", "PATH": pathList(systemDir(), `C:\opt\none`),
 		"USER": "nobody", "USERDOMAIN": "domain", "PUBLIC": `C:\public`, "PSModulePath": `C:\modules`,
+		strings.ToUpper(noCurrentDirectory): "0",
 	}
 }
 

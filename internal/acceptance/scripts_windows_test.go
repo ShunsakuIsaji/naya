@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf16"
 )
 
 // The scripts pass their arguments on to the dummy executable, which records
@@ -207,18 +208,42 @@ const otherProgram = "naya-other"
 
 // startWithOther serves a batch file as /run?v= and, as /control, one that runs
 // otherProgram.
-func startWithOther(t *testing.T, body string) (*proc, *dummy) {
+func startWithOther(t *testing.T, ext, body string) (*proc, *dummy) {
 	t.Helper()
 	d := newDummy(t, "tool")
 	placeDummy(t, d.path(otherProgram+".exe"))
 	env := d.scriptEnv(M{"stdout": "{}"})
 	env["PATH"] = M{"value": pathList(d.dir, systemDir())}
-	run := scriptOp("run", newScript(t, d, "run.cmd", body), A{"{{v}}"}, env, anyText())
-	control := scriptOp("control", newScript(t, d, "control.cmd", otherProgram+"\r\n"), A{}, env, nil)
+	run := scriptOp("run", newScript(t, d, "run"+ext, body), A{"{{v}}"}, env, anyText())
+	control := scriptOp("control", newScript(t, d, "control"+ext, otherProgram+"\r\n"), A{}, env, nil)
 	for _, op := range []M{run, control} {
 		op["response"] = M{"format": "text", "extract": "{}"}
 	}
 	return start(t, config(run, control), options{debug: true}), d
+}
+
+// runsOnlyWith sends each value to a batch file that passes it on to the dummy
+// once. Nothing else may run, and the value must arrive unchanged.
+func runsOnlyWith(t *testing.T, ext, body string, values []string) {
+	t.Helper()
+	p, d := startWithOther(t, ext, body)
+	for _, v := range values {
+		before := len(d.starts(t))
+		r := slowGet(t, p, "/run?v="+pct(v))
+		if r.status != 200 {
+			t.Errorf("%q: answer %d %s, want 200", v, r.status, r.body)
+		}
+		runs := d.starts(t)[before:]
+		for _, s := range runs {
+			if !sameText(s.Exe, d.exe) {
+				t.Fatalf("the value %q ran %q", v, s.Argv)
+			}
+		}
+		if len(runs) != 1 || !slices.Equal(runs[0].Argv[1:], []string{v}) {
+			t.Errorf("%q: the program ran as %+v, want once with the value", v, runs)
+		}
+	}
+	wantControl(t, p, d)
 }
 
 // wantControl shows that otherProgram would have been found and recorded.
@@ -230,70 +255,35 @@ func wantControl(t *testing.T, p *proc, d *dummy) {
 	}
 }
 
-// WIN-07 covers two groups of batch files.
-//
-//   - TestWIN07_UnquotedArgumentsRunNothingElse: the argument without quotes of
-//     the script (%1, %~1, %*) in plain commands, and %1, which still has the
-//     quotes of naya, in "if" and "for". What a value turns into is up to the
-//     script (SPEC §7.4), but it must not run anything else.
-//   - TestWIN07_QuotedArgumentsRunNothingElse: "%~1", as SPEC §7.4 recommends,
-//     in "if", "for", blocks and "call". The value must also arrive unchanged.
-//
-// Not covered are %~1 without quotes in "if", "for" or a block, and "%1", whose
-// quotes end those of naya. cmd.exe reads the value as syntax there: on Windows
-// Server, "1==1 naya-other" ran the other program in "if %~1==x". WIN-07 asks
-// that no accepted value does so, while SPEC §4.3 accepts these values and §7.4
-// leaves their use to the author of the script. Until that is decided, no test
-// fixes either result.
-func TestWIN07_UnquotedArgumentsRunNothingElse(t *testing.T) {
+// SPEC §7.4: naya puts each argument in quotes. A plain command with %1 or %*
+// shows them as they come from naya: a value is one argument and is not read as
+// a command. How a script may use them safely is the subject of WIN-07.
+func TestWIN04_BatchArgumentsComeInQuotes(t *testing.T) {
 	t.Parallel()
 	const other = otherProgram
-	scripts := map[string]string{
-		"as_given":     "\"%DUMMY_EXE%\" %1\r\n",
-		"without":      "\"%DUMMY_EXE%\" %~1\r\n",
-		"all":          "\"%DUMMY_EXE%\" %*\r\n",
-		"call":         "call \"%DUMMY_EXE%\" %~1\r\n",
-		"set":          "set X=%~1\r\n\"%DUMMY_EXE%\" %X%\r\n",
-		"set_as_given": "set X=%1\r\n\"%DUMMY_EXE%\" %X%\r\n",
-		"delayed":      "setlocal EnableDelayedExpansion\r\nset X=%~1\r\n\"%DUMMY_EXE%\" %~1 !X!\r\n",
-		"echo":         "echo %~1 1>&2\r\n\"%DUMMY_EXE%\"\r\n",
-		"if_as_given":  "if %1==x echo same 1>&2\r\n\"%DUMMY_EXE%\"\r\n",
-		"for_as_given": "for %%i in (%1) do echo item 1>&2\r\n\"%DUMMY_EXE%\"\r\n",
-	}
 	var values []string
 	for _, sep := range []string{" ", ";", ",", "=", "(", ")", ") ", " ( ", ";;", " ; ", "@", ":", "+", "`", "'", "$", "#", "~", "*", "?", "/", "[", "{", "-", "\u00a0", "\u2028", "\u3000", "\uff06", "\uff5c", "\uff1b", "\uff02"} {
-		values = append(values, "a"+sep+other, sep+other)
+		values = append(values, "a"+sep+other)
+		if sep != "-" { // refused at the head (SPEC §4.3)
+			values = append(values, sep+other)
+		}
 	}
 	values = append(values, other, "("+other+")", "a) else ("+other, "a) do "+other+" (", "1==1 "+other, "$("+other+")", "`"+other+"`",
 		"call "+other, "a /c "+other, "a cmd /c "+other, ":: "+other, "rem "+other, "a \\"+other+" b")
-	for name, body := range scripts {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			p, d := startWithOther(t, body)
-			for _, v := range values {
-				if !scriptAccepts(".cmd", "head", v) {
-					wantError(t, p.get(t, "/run?v="+pct(v)), 400, "INVALID_INPUT") // it starts with "-"
-					continue
-				}
-				r := slowGet(t, p, "/run?v="+pct(v))
-				// A batch file may well fail over such a value.
-				if r.status != 200 && r.status != 502 {
-					t.Errorf("%q: answer %d %s", v, r.status, r.body)
-				}
-				for _, s := range d.starts(t) {
-					if !sameText(s.Exe, d.exe) {
-						t.Fatalf("the value %q ran %q (answer %d %s)", v, s.Argv, r.status, r.body)
-					}
-				}
-			}
-			if d.traces(t) < len(values)/2 || len(d.starts(t)) == 0 {
-				t.Errorf("%d values led to %d runs of the script and %d of the program only", len(values), d.traces(t), len(d.starts(t)))
-			}
-			wantControl(t, p, d)
-		})
+	for name, body := range map[string]string{"first": "\"%DUMMY_EXE%\" %1\r\n", "all": forwardBatch} {
+		for _, ext := range []string{".cmd", ".bat"} {
+			t.Run(name+ext, func(t *testing.T) {
+				t.Parallel()
+				runsOnlyWith(t, ext, body, values)
+			})
+		}
 	}
 }
 
+// WIN-07: "%~1", as SPEC §7.4 demands, in "if", "for", blocks and "call". In
+// other ways of writing it, such as %~1 without quotes, accepted values can be
+// read as commands. SPEC §7.4 says that naya does not prevent this, so no test
+// expects anything there.
 func TestWIN07_QuotedArgumentsRunNothingElse(t *testing.T) {
 	t.Parallel()
 	const other = otherProgram
@@ -302,6 +292,13 @@ func TestWIN07_QuotedArgumentsRunNothingElse(t *testing.T) {
 		"if":            "if \"%~1\"==\"x\" echo same 1>&2\r\n" + run + "\r\n",
 		"if_else":       "if \"%~1\"==\"x\" (" + run + ") else (" + run + ")\r\n",
 		"if_else_lines": "if \"%~1\"==\"x\" (\r\n" + run + "\r\n) else (\r\n" + run + "\r\n)\r\n",
+		"if_not":        "if not \"%~1\"==\"\" " + run + "\r\n",
+		"if_right":      "if /i \"y\"==\"%~1\" (echo same 1>&2) else " + run + "\r\n",
+		"if_else_if":    "if \"%~1\"==\"y\" (\r\necho y 1>&2\r\n) else if \"%~1\"==\"z\" (\r\necho z 1>&2\r\n) else (\r\n" + run + "\r\n)\r\n",
+		"for_body":      "for %%i in (1) do " + run + "\r\n",
+		"for_body_if":   "for %%i in (1) do (\r\nif not \"%~1\"==\"y\" (\r\n" + run + "\r\n)\r\n)\r\n",
+		"for_text":      "for /f \"delims=\" %%i in (\"%~1\") do " + run + "\r\n",
+		"blocks":        "(\r\nif 1==1 (\r\nfor %%i in (\"%~1\") do (\r\n\"%DUMMY_EXE%\" \"%%~i\"\r\n)\r\n)\r\n)\r\n",
 		"for":           "for %%i in (\"%~1\") do \"%DUMMY_EXE%\" \"%%~i\"\r\n",
 		"for_lines":     "for %%i in (\"%~1\") do (\r\n\"%DUMMY_EXE%\" \"%%~i\"\r\n)\r\n",
 		"block":         "( " + run + " )\r\n",
@@ -316,29 +313,15 @@ func TestWIN07_QuotedArgumentsRunNothingElse(t *testing.T) {
 		"x", "1==1 " + other, "1==1 " + other + " ", "not 1==2 " + other, "a neq b " + other, " neq 1 " + other,
 		"==1 (echo no) else " + other, "a) else " + other, ") else " + other, "a) else (" + other, "a) do " + other + " (", ") do " + other + " (",
 		"a) " + other, ") " + other, "a)", ")", "(", "f(x)", "(" + other + ")", other, "a b", "a,b;c=d",
+		"a," + other, "a;" + other, "a=" + other, "a)," + other, ")) " + other, "x==x (" + other + ") ", "a\uff02 " + other, "a\uff02) " + other, "\uff02\uff06 " + other,
 	}
 	for name, body := range scripts {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			p, d := startWithOther(t, body)
-			for _, v := range values {
-				before := len(d.starts(t))
-				r := slowGet(t, p, "/run?v="+pct(v))
-				if r.status != 200 {
-					t.Errorf("%q: answer %d %s, want 200", v, r.status, r.body)
-				}
-				runs := d.starts(t)[before:]
-				for _, s := range runs {
-					if !sameText(s.Exe, d.exe) {
-						t.Fatalf("the value %q ran %q", v, s.Argv)
-					}
-				}
-				if len(runs) != 1 || !slices.Equal(runs[0].Argv[1:], []string{v}) {
-					t.Errorf("%q: the program ran as %+v, want once with the value", v, runs)
-				}
-			}
-			wantControl(t, p, d)
-		})
+		for _, ext := range []string{".cmd", ".bat"} {
+			t.Run(name+ext, func(t *testing.T) {
+				t.Parallel()
+				runsOnlyWith(t, ext, body, values)
+			})
+		}
 	}
 }
 
@@ -561,29 +544,111 @@ func TestCLI09_ScriptsHaveNoInput(t *testing.T) {
 	}
 }
 
-// SPEC §4.3 allows values of any length, but cmd.exe does not take more than
-// 8191 characters. Such a value must not arrive in parts.
+// wantNotStarted checks the answer to a command line that is too long: it is no
+// refusal of the input, and without a process there is no exit code.
+func wantNotStarted(t *testing.T, r *response) {
+	t.Helper()
+	if code, ok := wantError(t, r, 502, "EXECUTION_FAILED").Details["exit_code"]; ok {
+		t.Errorf("exit_code = %v, but no process should have started", code)
+	}
+}
+
+// SPEC §7.4: the command line of a batch file has at most 8191 characters. A
+// longer one is not run at all, and certainly not in parts.
 func TestWIN04_LongValueIsNotCut(t *testing.T) {
 	t.Parallel()
-	d := newDummy(t, "tool")
-	p := start(t, config(scriptOp("run", newScript(t, d, "long.cmd", forwardBatch), A{"{{v}}", "last"}, d.scriptEnv(M{"stdout": "{}"}), anyText())), options{debug: true})
-	for _, n := range []int{4000, 7500, 8100, 8191, 8192, 9000, 16000} {
-		v := strings.Repeat("v", n-1) + "w"
-		before := len(d.starts(t))
-		r := slowGet(t, p, "/run?v="+v)
-		runs := d.starts(t)[before:]
-		if r.status == 200 || n <= 4000 {
-			wantOK(t, r)
-		} else {
-			t.Logf("%d characters: %d %s", n, r.status, r.body)
-		}
-		for _, s := range runs {
-			if got := s.Argv[1:]; !slices.Equal(got, []string{v, "last"}) {
-				t.Errorf("%d characters arrived as %d arguments, %s", n, len(got), clip(strings.Join(got, " | ")))
+	for _, ext := range []string{".cmd", ".bat"} {
+		t.Run(ext, func(t *testing.T) {
+			t.Parallel()
+			const limit = 8191
+			d := newDummy(t, "tool")
+			// How long the command line is apart from the value is up to naya. So a
+			// script with a path of the same length reports one.
+			op := func(id, body string) M {
+				return scriptOp(id, newScript(t, d, id+ext, body), A{"{{v}}", "last"}, d.scriptEnv(M{"stdout": "{}"}), anyText())
 			}
-		}
-		if r.status == 200 && len(runs) != 1 {
-			t.Errorf("%d characters: success, but the program ran %d times", n, len(runs))
-		}
+			p := start(t, config(op("line", "set \"HOST_LINE=%CMDCMDLINE%\"\r\n"+forwardBatch), op("long", forwardBatch)), options{debug: true})
+			wantOK(t, slowGet(t, p, "/line?v=vvvw"))
+			lines := envValues(d.only(t).Env, "HOST_LINE")
+			if len(lines) != 1 || strings.Count(lines[0], "vvvw") != 1 {
+				t.Fatalf("the command line was recorded as %q", lines)
+			}
+			rest := len(utf16.Encode([]rune(lines[0]))) - len("vvvw")
+			t.Logf("%d characters apart from the value: %s", rest, lines[0])
+			fits := limit - rest
+			for _, n := range []int{4000, 7500, fits - 1, fits, fits + 1, fits + 2, limit, limit + 1, 9000, 16000, 20000} {
+				v := strings.Repeat("v", n-1) + "w"
+				starts, traces := len(d.starts(t)), d.traces(t)
+				r := slowGet(t, p, "/long?v="+v)
+				runs, scripts := d.starts(t)[starts:], d.traces(t)-traces
+				t.Logf("value of %d, command line of %d characters: answer %d, %d scripts and %d programs ran", n, rest+n, r.status, scripts, len(runs))
+				if n > fits {
+					wantNotStarted(t, r)
+					if scripts != 0 || len(runs) != 0 {
+						t.Errorf("command line of %d characters: %d scripts and %d programs ran, want none", rest+n, scripts, len(runs))
+					}
+					continue
+				}
+				wantOK(t, r)
+				if scripts != 1 || len(runs) != 1 {
+					t.Errorf("command line of %d characters: %d scripts and %d programs ran, want one each", rest+n, scripts, len(runs))
+				}
+				for _, s := range runs {
+					if got := s.Argv[1:]; !slices.Equal(got, []string{v, "last"}) {
+						t.Errorf("%d characters arrived as %d arguments, %s", n, len(got), clip(strings.Join(got, " | ")))
+					}
+				}
+			}
+		})
+	}
+}
+
+// The limit counts characters, not the bytes of their UTF-8 form.
+func TestWIN04_LongJapaneseValue(t *testing.T) {
+	t.Parallel()
+	d := newDummy(t, "tool")
+	p := start(t, config(scriptOp("run", newScript(t, d, "run.cmd", forwardBatch), A{"{{v}}", "{{v}}"}, d.scriptEnv(M{"stdout": "{}"}), anyText())), options{debug: true})
+	v := strings.Repeat("\u3042", 1500) // twice 4500 bytes; the URL may have 32 KiB
+	wantOK(t, slowGet(t, p, "/run?v="+pct(v)))
+	if got := d.lastArgs(t); !slices.Equal(got, []string{v, v}) {
+		t.Errorf("%d arguments arrived, want the two values: %s", len(got), clip(strings.Join(got, " | ")))
+	}
+}
+
+// SPEC §7.4: other programs have the limit of the system, 32767 characters. The
+// value is used four times, because a URL cannot be that long (SPEC §11).
+func TestWIN04_CommandLineOverTheSystemLimit(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"exe", "ps1"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			d := newDummy(t, "tool")
+			command := d.exe
+			if kind == "ps1" {
+				command = newScript(t, d, "run.ps1", forwardPS)
+			}
+			p := start(t, config(scriptOp("run", command, A{"{{v}}", "{{v}}", "{{v}}", "{{v}}"}, d.scriptEnv(M{"stdout": "{}"}), anyText())), options{debug: true})
+			for _, c := range []struct {
+				n    int
+				runs bool
+			}{{3000, true}, {7500, true}, {8192, false}, {16000, false}, {10, true}} {
+				v := strings.Repeat("v", c.n-1) + "w"
+				starts, traces := len(d.starts(t)), d.traces(t)
+				r := slowGet(t, p, "/run?v="+v)
+				runs, scripts := d.starts(t)[starts:], d.traces(t)-traces
+				t.Logf("4 values of %d characters: answer %d, %d scripts and %d programs ran", c.n, r.status, scripts, len(runs))
+				if !c.runs {
+					wantNotStarted(t, r)
+					if scripts != 0 || len(runs) != 0 {
+						t.Errorf("4 values of %d characters: %d scripts and %d programs ran, want none", c.n, scripts, len(runs))
+					}
+					continue
+				}
+				wantOK(t, r)
+				if len(runs) != 1 || !slices.Equal(runs[0].Argv[1:], []string{v, v, v, v}) {
+					t.Errorf("4 values of %d characters: %d programs ran, want one with exactly these values", c.n, len(runs))
+				}
+			}
+		})
 	}
 }

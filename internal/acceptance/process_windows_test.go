@@ -38,10 +38,19 @@ func wantAllGone(t *testing.T, p *proc, d *dummy, within time.Duration) {
 	waitFor(t, within, fmt.Sprintf("the interpreter %s (pid %d) has ended", s.Parent, s.Ppid), func() bool { return !isRunning(s.Ppid, s.Parent) })
 }
 
-// wantOwnConsole checks that a process shares no console with naya and shows no
-// window (SPEC §7.4).
+// wantOwnConsole checks that a process has a console that it shares only with
+// processes of the same job, so not with naya, and that shows no window (SPEC
+// §7.4).
 func wantOwnConsole(t *testing.T, p *proc, s event) {
 	t.Helper()
+	if !slices.Contains(s.Console, s.Pid) {
+		t.Errorf("pid %d has no console: the processes on it are %v", s.Pid, s.Console)
+	}
+	for _, pid := range s.Console {
+		if !slices.Contains(s.Job, pid) {
+			t.Errorf("pid %d shares its console with pid %d, which is not in its job: console %v, job %v", s.Pid, pid, s.Console, s.Job)
+		}
+	}
 	if slices.Contains(s.Console, p.cmd.Process.Pid) || slices.Contains(s.Console, os.Getpid()) {
 		t.Errorf("pid %d shares a console with %v, among them naya (%d) or the tests (%d)", s.Pid, s.Console, p.cmd.Process.Pid, os.Getpid())
 	}

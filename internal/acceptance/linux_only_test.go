@@ -40,8 +40,9 @@ func terminal(t *testing.T) (master, slave *os.File) {
 }
 
 // SPEC §7.3: a CLI has no TTY, even if naya itself was started from one. Tools
-// that ask for a password open /dev/tty regardless of their stdin. Windows has
-// no terminal devices; TestCLI09_ConsoleIsNotShared covers its consoles.
+// that ask for a password open /dev/tty regardless of their stdin. On
+// Windows, a hidden console of its own takes the place of this rule (SPEC
+// §7.4); TestCLI09_ConsoleIsNotShared covers it.
 func TestCLI09_NoTerminal(t *testing.T) {
 	t.Parallel()
 	_, slave := terminal(t)

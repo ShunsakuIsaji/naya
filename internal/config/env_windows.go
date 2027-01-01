@@ -9,8 +9,12 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// noCurrentDir names the variable that keeps cmd.exe from looking for programs
+// in the working directory, whatever its value is.
+const noCurrentDir = "NoDefaultCurrentDirectoryInExePath"
+
 // reservedEnv lists what cli.env cannot set (SPEC §7.4).
-var reservedEnv = []string{"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA"}
+var reservedEnv = []string{"HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", noCurrentDir}
 
 func sameEnvName(a, b string) bool { return strings.EqualFold(a, b) }
 
@@ -18,6 +22,7 @@ func sameEnvName(a, b string) bool { return strings.EqualFold(a, b) }
 // lookup ignores the case of names, like the OS.
 func baseEnv(ambient bool, lookup func(string) (string, bool)) ([]EnvVar, error) {
 	env := present(lookup, "SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "TEMP", "TMP", "ProgramData", "ProgramFiles", "ProgramFiles(x86)")
+	env = append(env, EnvVar{Name: noCurrentDir, Value: "1"}) // never naya's own value
 	if ambient {
 		return append(env, present(lookup, "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "USERNAME", "PATH")...), nil
 	}
