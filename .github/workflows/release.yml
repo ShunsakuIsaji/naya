@@ -1,0 +1,148 @@
+# Builds the binaries for macOS and Windows and puts them on a GitHub release.
+# Start it by hand: Actions > Release > Run workflow.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, for example v0.2.0
+        required: true
+        type: string
+      draft:
+        description: Create a draft, which only becomes public once you publish it
+        type: boolean
+        default: true
+  push: # TEMPORARY: tests everything but the release job
+    branches: [claude/release-binaries]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+env:
+  VERSION: ${{ inputs.version || 'v0.0.0-test' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check the version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::The version must look like v0.2.0"
+            exit 1
+          fi
+          # A release would silently use an existing tag, whatever it points to.
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$VERSION" --jq '.[].ref')
+          if grep -qxF "refs/tags/$VERSION" <<< "$refs"; then
+            echo "::error::The tag $VERSION already exists"
+            exit 1
+          fi
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir dist
+          # The licenses of everything that is linked into the binaries.
+          {
+            echo "== Go"
+            cat "$(go env GOROOT)/LICENSE"
+            for os in darwin windows; do
+              GOOS=$os go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}@{{.Version}}|{{.Dir}}{{end}}{{end}}' ./cmd/naya
+            done | sed '/^$/d' | sort -u | while IFS='|' read -r module dir; do
+              echo
+              echo "== $module"
+              cat "$dir"/LICENSE*
+              if [ -f "$dir/NOTICE" ]; then cat "$dir/NOTICE"; fi
+            done
+          } > THIRD_PARTY_LICENSES.txt
+          for target in darwin/arm64 darwin/amd64 windows/amd64; do
+            os=${target%/*} arch=${target#*/}
+            name=naya_${VERSION}_${os/darwin/macos}_$arch
+            mkdir "$name"
+            GOOS=$os GOARCH=$arch go build -trimpath -o "$name/" ./cmd/naya
+            cp README.md SPEC.md examples/naya.yaml THIRD_PARTY_LICENSES.txt "$name/"
+            if [ "$os" = windows ]; then
+              zip -qr "dist/$name.zip" "$name"
+            else
+              tar -czf "dist/$name.tar.gz" "$name"
+            fi
+          done
+          cd dist
+          sha256sum naya_* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist
+          path: dist
+          if-no-files-found: error
+
+  # Runs the first example of the README with the packaged binaries.
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: macos-latest, file: macos_arm64.tar.gz}
+          - {runner: macos-15-intel, file: macos_amd64.tar.gz}
+          - {runner: windows-latest, file: windows_amd64.zip}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-go@v6 # the example runs the go command
+        with:
+          go-version: stable
+          cache: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: dist
+      - name: Run the packaged binary
+        env:
+          FILE: ${{ matrix.file }}
+        run: |
+          package=naya_${VERSION}_$FILE
+          if [[ "$package" = *.zip ]]; then unzip -q "$package"; else tar -xzf "$package"; fi
+          cd "naya_${VERSION}_${FILE%%.*}"
+          awk '/^<!-- file: hello.yaml -->/ {on=1; next} on && /^```yaml/ {copy=1; next} copy && /^```/ {exit} copy' README.md > hello.yaml
+          go version -m ./naya* | grep -E 'GOOS|GOARCH|vcs'
+          ./naya validate -c hello.yaml --check-env
+          ./naya serve -c hello.yaml &
+          trap 'kill $!' EXIT
+          curl -fsS --retry 20 --retry-delay 1 --retry-all-errors http://127.0.0.1:8080/go/version | tee result.json
+          grep -q '"version":"go' result.json
+
+  release:
+    needs: smoke
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: dist
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DRAFT: ${{ inputs.draft }}
+        run: |
+          flags=(--draft="$DRAFT")
+          if [[ "$VERSION" = *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$VERSION" dist/* --target "$GITHUB_SHA" --title "naya $VERSION" --generate-notes "${flags[@]}"
