@@ -103,7 +103,7 @@ curl http://127.0.0.1:8080/devices/dev-1
 - 終了コードは、成功が0、設定や環境の誤りが1、使い方の誤りが2である。
 - SIGTERMかSIGINTで受付を止め、10秒の猶予後に残りの実行を終了する。
 
-MVPは読み取り専用の操作とGETのみに対応する。動作環境はLinuxで、macOSは開発用途に限る。
+MVPは読み取り専用の操作とGETのみに対応する。動作環境はLinuxとWindows（x64）で、macOSは開発用途に限る。
 
 ## What naya does not guarantee
 

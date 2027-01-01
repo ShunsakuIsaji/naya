@@ -30,7 +30,7 @@ API利用者は操作と入力値を指定できるが、実行方法そのも�
 - Implementation language: Go
 - Distribution: Single binary
 - Configuration: YAML
-- Supported OS: Linux（macOSは開発用途。Windowsは対象外）
+- Supported OS: Linux、Windows（Windows 11とWindows Server 2022以降のx64）。macOSは開発用途。Windowsだけの規則は§7.4にまとめる
 - Persistent database: None
 - LLM dependency: None
 
@@ -216,6 +216,8 @@ nayaは、値の展開位置に応じた次の制約を入力スキーマに加�
 | すべての `string` | NULと制御文字を禁止 |
 | CLI引数の先頭 | `string` は `-` で始まる値を禁止。`integer` は0以上 |
 | URLパス | 空文字、`.`、`..`、`/` を含む値を禁止 |
+| バッチファイルの引数（§7.4） | `string` は `"` `%` `!` `^` `&` `\|` `<` `>` を含む値と、`\` で終わる値を禁止 |
+| PowerShellスクリプトの引数（§7.4） | `string` は `"` を含む値と、`\` で終わる値を禁止。引数の先頭では `–` `—` `―`（U+2013〜U+2015）で始まる値も禁止 |
 
 制御文字はU+0000〜U+001FとU+007F〜U+009Fとする。引数の先頭のプレースホルダーが空文字になりうる場合は、直後のプレースホルダーも先頭とみなす。
 
@@ -318,7 +320,7 @@ Executorは、解決済みの要求を1回だけ実行し、上限付きの出�
 - `env` で `HOME` は指定できない。`PATH` と `USER` は `env` の値で上書きできる。
 - `from_env` の変数が未設定なら起動エラーとする。空文字は設定された値として、そのまま渡す。
 - `ambient` で渡す `HOME`、`USER`、`PATH` のうち、nayaの環境にないものは渡さない。
-- `command` の名前はnayaの `PATH` で解決する。`/` を含む相対パスは起動エラーとする。
+- `command` の名前はnayaの `PATH` で解決する。`/` を含む相対パスは起動エラーとする。絶対パスかどうかは、実行しているOSの規則で判定する。
 - `ambient` に依存する操作は、`naya validate` と起動時ログに一覧で示す。
 - 起動時ログに、CLI操作ごとの操作IDと、解決した `command` の絶対パスを示す。引数と環境変数の値は示さない。パスに管理対象の秘密の原文が含まれる場合は、パスの代わりに伏せたことを示す。
 - `explicit` は既存環境への意図しない依存を防ぐためのもので、隔離ではない。
@@ -332,6 +334,51 @@ Executorは、解決済みの要求を1回だけ実行し、上限付きの出�
 - AWS CLIでは `--profile` を `args` に固定する。`AWS_PROFILE` は、環境に `AWS_ACCESS_KEY_ID` があると優先されない。
 - CLIには `file://` や `@file` のように値を特別に解釈するものがある。`enum` か `pattern` で許可する文字を絞る。
 - `ssh` は引数を連結してリモートのシェルに渡す。リモートコマンドは固定し、可変部分は `enum` にする。`BatchMode=yes` を指定する。
+
+### 7.4 CLI executor on Windows
+
+Windowsでは、§7.3を次のように読み替える。書いていない規則は§7.3と同じとする。
+
+**起動と終了**
+
+- プロセスグループの代わりにJob Objectを使う。子プロセスは、自分の処理を始める前にJob Objectへ入れる。期限切れ、利用者の切断、上限超過、正常終了の後には、残るプロセスをJob Objectごと終了させる。nayaが強制終了された場合も、残るプロセスは終了する。
+- 子プロセスには、nayaのコンソールを共有させず、ウィンドウも表示しない。
+- 作業ディレクトリは、Windowsがあるドライブのルートとする。
+- nayaは、Ctrl+CとCtrl+Breakで、SIGINTと同じ手順で終了する。コンソールを閉じた場合も同じ手順を始めるが、OSが猶予の途中で打ち切ることがある。
+
+**commandの解決**
+
+- `\` を含む相対パスと、`C:tool` のようにドライブだけを指定したパスも起動エラーとする。カレントディレクトリからは探さない。
+- 拡張子を省いた名前は `PATHEXT` に従って探す。見つかったものが `.exe` でも `.com` でもなければ起動エラーとし、拡張子まで書くように示す。
+
+**環境変数**
+
+| `credentials` | 渡すもの |
+|---|---|
+| 共通 | `SystemRoot`、`SystemDrive`、`windir`、`ComSpec`、`PATHEXT`、`TEMP`、`TMP`、`ProgramData`、`ProgramFiles`、`ProgramFiles(x86)` |
+| `ambient` | 共通に加えて `HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`APPDATA`、`LOCALAPPDATA`、`USERNAME`、`PATH` |
+| `explicit` | 共通に加えて、存在しないパスにした `HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA` と、`PATH`（既定値は `System32` とWindowsのディレクトリ） |
+
+- nayaの環境にないものは渡さない。
+- 変数名の大文字と小文字を区別しない。`env` に、大文字と小文字だけが異なる名前を重ねて書くと起動エラーとする。
+- `env` で `HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`APPDATA`、`LOCALAPPDATA` は指定できない。
+
+**スクリプト**
+
+`command` に拡張子まで書いた場合だけ、次のスクリプトを実行できる。拡張子の大文字と小文字は区別しない。Windows以外では、`command` を解決する時に起動エラーとする。
+
+| 拡張子 | 実行方法 |
+|---|---|
+| `.cmd`、`.bat` | システムの `cmd.exe`。AutoRunと遅延環境変数の展開を無効にし、各引数を引用符で囲む |
+| `.ps1` | システムのWindows PowerShell 5.1を、プロファイルを読まず、対話なしで `-File` により起動する。実行ポリシーは変更しない |
+
+- スクリプトに渡す入力値には§4.3の制約を加える。この制約は、OSによらず `command` の拡張子だけで決める。
+- `.cmd` と `.bat` では、固定の引数とファイルのパスに `"` `%` `!` `^` `&` `|` `<` `>` があれば起動エラーとする。`.ps1` では、固定の引数の `"` と、`--%` だけの引数を起動エラーとする。どちらも、`\` で終わる固定の引数は起動エラーとする。
+- §4.3の制約は、値がnayaからスクリプトまで1つの引数として届き、命令として解釈されないためのものである。スクリプト内での扱いは作成者が責任を持つ。バッチファイルでは `"%~1"` のように引用符で囲む。囲まなければ、空白などで引数が分かれる。
+- PowerShell 5.1は、スクリプトからさらに別のプログラムを呼ぶときに空文字の引数を落とす。
+- PowerShellスクリプトは、途中でエラーが起きても終了コード0で終わることがある。`$ErrorActionPreference = 'Stop'` を指定し、呼び出したプログラムの `$LASTEXITCODE` を確かめて `exit` で返す。
+- 出力はUTF-8に限る。他の文字コードは変換せず、§8のとおり失敗とする。スクリプトでは出力の文字コードをUTF-8に設定する。
+- PowerShell 7のスクリプトは、`command: pwsh` と固定の引数 `-NoProfile`、`-File`、スクリプトのパスで呼べる。この場合、§4.3のPowerShell向けの制約は自動では加わらないので、`pattern` で絞る。
 
 ## 8. Response processing
 
