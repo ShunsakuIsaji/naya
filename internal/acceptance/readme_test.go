@@ -83,10 +83,82 @@ var (
 	markerLine = regexp.MustCompile(`^<!-- ((?:file|run|bad): \S(?:.*\S)?) -->$`)
 )
 
+var (
+	quoteMark = regexp.MustCompile(`^ {0,3}> ?`)
+	itemMark  = regexp.MustCompile(`^ *(?:[-*+]|[0-9]{1,9}[.)])( +|$)`)
+	ruleLine  = regexp.MustCompile(`^ *(?:#{1,6}(?: |$)|=+ *$|(?:- *){3,}$|(?:\* *){3,}$|(?:_ *){3,}$)`)
+)
+
+// indentedCode finds code blocks that only their indentation of four columns
+// marks. Such lines continue the text when they follow a paragraph directly,
+// and in a list the four columns count from the text of the item.
+type indentedCode struct {
+	items     []int // columns at which the text of the open list items starts
+	paragraph bool  // the line before belongs to a paragraph
+	quoted    bool
+	inside    bool // the block is already reported
+}
+
+// startsAt takes the next line outside of fenced blocks and reports whether an
+// indented code block starts there.
+func (c *indentedCode) startsAt(line string) bool {
+	// A tab reaches to the next multiple of four columns.
+	for i := strings.IndexByte(line, '\t'); i >= 0; i = strings.IndexByte(line, '\t') {
+		line = line[:i] + strings.Repeat(" ", 4-i%4) + line[i+1:]
+	}
+	if len(c.items) == 0 || c.quoted {
+		quoted := quoteMark.MatchString(line)
+		if quoted != c.quoted && (quoted || !c.paragraph) {
+			*c = indentedCode{quoted: quoted}
+		}
+		for quoteMark.MatchString(line) {
+			line = quoteMark.ReplaceAllString(line, "")
+		}
+	}
+	text := strings.TrimLeft(line, " ")
+	if strings.TrimSpace(text) == "" {
+		c.paragraph = false
+		return false
+	}
+	indent := len(line) - len(text)
+	item := itemMark.FindStringSubmatch(line)
+	rule := ruleLine.MatchString(line)
+	if c.paragraph && item == nil && !rule {
+		return false
+	}
+	for len(c.items) > 0 && indent < c.items[len(c.items)-1] {
+		c.items = c.items[:len(c.items)-1]
+	}
+	base := 0
+	if len(c.items) > 0 {
+		base = c.items[len(c.items)-1]
+	}
+	if indent-base >= 4 {
+		first := !c.paragraph && !c.inside
+		c.inside = !c.paragraph
+		return first
+	}
+	c.inside = false
+	if item != nil && !rule {
+		column, code := len(item[0]), false
+		if spaces := len(item[1]); spaces > 4 || column == len(line) {
+			code = column < len(line)
+			column += 1 - spaces
+		}
+		c.items = append(c.items, column)
+		c.paragraph = !code && len(item[0]) < len(line)
+		c.inside = code
+		return code
+	}
+	c.paragraph = !rule && !(strings.HasPrefix(text, "<!--") && strings.Contains(text, "-->"))
+	return false
+}
+
 // parseREADME returns all code blocks and what is wrong with their markers.
 func parseREADME(text string) (blocks []codeBlock, problems []string) {
 	lines := strings.Split(text, "\n")
 	marker, markerAt := "", 0
+	var indented indentedCode
 	for i := 0; i < len(lines); i++ {
 		report := func(format string, a ...any) {
 			problems = append(problems, fmt.Sprintf("README.md:%d: ", i+1)+fmt.Sprintf(format, a...))
@@ -97,6 +169,9 @@ func parseREADME(text string) (blocks []codeBlock, problems []string) {
 			marker = ""
 		}
 		if fence == nil {
+			if indented.startsAt(lines[i]) {
+				report("a code block marked by indentation only is not checked; use a fence at the beginning of the line")
+			}
 			if m := markerLine.FindStringSubmatch(lines[i]); m != nil {
 				marker, markerAt = m[1], i+1
 			} else if strings.Contains(lines[i], "<!--") {
@@ -104,6 +179,7 @@ func parseREADME(text string) (blocks []codeBlock, problems []string) {
 			}
 			continue
 		}
+		indented = indentedCode{}
 		if fence[1] != "" {
 			report("an indented or quoted code block is not checked; start it at the beginning of the line")
 		}
@@ -206,9 +282,35 @@ func TestREADME_MarkerProblems(t *testing.T) {
 		"indented_block":  "- item\n  ```yaml\n  a: 1\n  ```\n",
 		"block_in_item":   "- ```yaml\n  a: 1\n  ```\n",
 		"block_not_ended": "```yaml\na: 1\n",
+
+		"indentation_only":          "text\n\n    naya validate\n",
+		"indentation_by_tab":        "text\n\n\tnaya validate\n",
+		"indentation_at_start":      "    naya validate\n",
+		"indentation_after_heading": "# Title\n    naya validate\n",
+		"indentation_after_fence":   "```text\na\n```\n    naya validate\n",
+		"indentation_after_list":    "- item\n\ntext\n\n    naya validate\n",
+		"indentation_in_item":       "- item\n\n      naya validate\n",
+		"indentation_in_quote":      "> text\n>\n>     naya validate\n",
 	} {
 		if _, problems := parseREADME(text); len(problems) == 0 {
 			t.Errorf("%s: no problem was found in %q", name, text)
+		}
+	}
+	for name, text := range map[string]string{
+		"paragraph":         "text\n    more text\n",
+		"three_spaces":      "text\n\n   more text\n",
+		"item":              "- item\n    more text\n",
+		"paragraph_of_item": "- item\n\n    more text\n",
+		"numbered_item":     "10. item\n\n    more text\n\n    and more\n",
+		"nested_items":      "- a\n    - b\n        - c\n\n          more text\n\n    more text\n",
+		"loose_items":       "1. a\n\n    - b\n\n        more text\n\n2. c\n",
+		"quote_in_item":     "- a\n\n  > quote\n\n    more text\n",
+		"quote":             "> text\n    more text\n",
+		"fenced":            "```text\n\n    a\n```\n",
+		"blank_line":        "text\n\n        \ntext\n",
+	} {
+		if _, problems := parseREADME(text); len(problems) != 0 {
+			t.Errorf("%s: %q gives %q", name, text, problems)
 		}
 	}
 	if blocks, _ := parseREADME("```yaml\na: 1\n```\n"); len(blocks) != 1 || blocks[0].marker != "" {

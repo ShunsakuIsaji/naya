@@ -216,13 +216,30 @@ func TestWIN09_InputCannotTakeTheNextPowerShellArgument(t *testing.T) {
 		wantArgsRefused(t, "tool.ps1", args, M{"v": str("^[a-z]*$"), "w": str("^[a-z]*$")})
 		wantArgsValid(t, "tool.exe", args, M{"v": str("^[a-z]*$"), "w": str("^[a-z]*$")})
 	})
-	// Here no input decides what the next argument belongs to. Whether SPEC §7.4
-	// means a wholly fixed "-Path:" too is not clear: its rule is about the result
-	// of an expansion.
+	// A fixed "-Path:" takes the next argument too. SPEC §7.4 refuses arguments
+	// that can have this form and lets the check err on the safe side.
 	t.Run("fixed", func(t *testing.T) {
 		t.Parallel()
-		for _, command := range slices.Concat(powerShellCommands, otherCommands) {
-			wantArgsValid(t, command, A{"-Path:", "last"}, M{})
+		others := slices.Concat(batchCommands, otherCommands)
+		for _, dash := range []string{"-", "\u2013", "\u2014", "\u2015"} {
+			for _, arg := range []any{dash + "Path:", M{"literal": dash + "Path:"}} {
+				for _, command := range powerShellCommands {
+					wantArgsRefused(t, command, A{"first", arg, "last"}, M{})
+				}
+				for _, command := range others {
+					wantArgsValid(t, command, A{"first", arg, "last"}, M{})
+				}
+			}
+			for _, text := range []string{dash + "Path", dash + "Path:value"} {
+				for _, arg := range []any{text, M{"literal": text}} {
+					for _, command := range slices.Concat(powerShellCommands, others) {
+						wantArgsValid(t, command, A{"first", arg, "last"}, M{})
+					}
+				}
+			}
+		}
+		for _, command := range slices.Concat(powerShellCommands, others) {
+			wantArgsValid(t, command, A{"first", "Path:", M{"literal": "Path:"}, "last"}, M{})
 			wantArgsValid(t, command, A{"-Id", "{{v}}", "last"}, M{"v": str("^.*$")})
 		}
 	})
@@ -327,6 +344,12 @@ func TestWIN09_ArgumentsThatCanExpandToForbiddenOnes(t *testing.T) {
 		{"stop_parsing_letters", "--{{v}}", M{"v": letters}, powerShellCommands, true},
 		{"stop_parsing_then_letters", "--%{{v}}", M{"v": letters}, powerShellCommands, true},
 		{"stop_parsing_after_letters", "{{v}}--%", M{"v": letters}, powerShellCommands, true},
+		// A placeholder has the same value everywhere in an argument.
+		{"stop_parsing_repeated_never", "-{{name}}{{name}}", M{"name": str("^[-%]$")}, powerShellCommands, true},
+		{"stop_parsing_repeated_around_never", "-{{v}}%{{v}}", M{"v": enum("", "-")}, powerShellCommands, true},
+		{"stop_parsing_repeated_empty", "-{{v}}{{v}}-%", M{"v": optional}, powerShellCommands, false},
+		{"stop_parsing_repeated_around_empty", "{{v}}--%{{v}}", M{"v": optional}, powerShellCommands, false},
+		{"stop_parsing_two_values", "-{{a}}{{b}}", M{"a": str("^[-%]$"), "b": str("^[-%]$")}, powerShellCommands, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()

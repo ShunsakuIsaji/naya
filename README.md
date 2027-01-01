@@ -246,7 +246,11 @@ curl "http://127.0.0.1:8080/go/package?name=net/http"
 Invoke-RestMethod "http://127.0.0.1:8080/go/package?name=net/http"
 ```
 
-`name=-h` は `pattern` に合わないので、`go` を実行せずに400を返す。AWS CLIの例は [examples/naya.yaml](examples/naya.yaml) にある。
+`name=-h` は `pattern` に合わないので、`go` を実行せずに400を返す。
+
+`pattern` を広げるときは、コマンドがその値をどう解釈するかを確かめる。この例で `.` と先頭の `/` を許すと、`go list` はローカルのファイルも読む。値が決まっているなら `enum` で列挙する。
+
+AWS CLIの例は [examples/naya.yaml](examples/naya.yaml) にある。
 
 ### HTTP APIを公開する
 
@@ -320,6 +324,8 @@ $env:DEVICE_API_TOKEN = "replace-with-your-token"
 Invoke-RestMethod http://127.0.0.1:8080/devices/dev-1
 ```
 
+トークンをコマンドに直接書くと、シェルの履歴に残る。実際のトークンは、bashなら `read -rs DEVICE_API_TOKEN && export DEVICE_API_TOKEN` で入力するか、秘密管理ツールから環境変数に渡す。
+
 ### 認証の選び方
 
 `credentials` は、nayaから外部への認証である。操作ごとに必ず書く。
@@ -332,16 +338,25 @@ Invoke-RestMethod http://127.0.0.1:8080/devices/dev-1
 | HTTP | `bearer` | `Authorization: Bearer ...` で認証するAPI |
 | HTTP | `header` | `X-API-Key` など独自のヘッダーで認証するAPI。`header: {name: X-API-Key, secret_env: NAME}` と書く |
 
+`explicit` は隔離ではない。環境変数によらずに認証情報を読むプログラムは防げない。
+
 どちらのCLIの設定でも、他の環境変数は自動では渡らない。必要なものは `env` に `{value: ...}`、`{from_env: NAME}`、`{secret_env: NAME}` で書く。
 
 `server.auth` は逆向きで、利用者からnayaへの認証である。`none` は自分だけが使うマシンのlocalhostで選ぶ。共用マシンやlocalhost以外での待ち受けでは `auth: {bearer: {secret_env: NAYA_TOKEN}}` とし（トークンは16バイト以上）、利用者は `Authorization: Bearer ...` を付けて呼ぶ。
+
+nayaの待ち受けはTLSに対応しない。localhost以外で待ち受けると、トークンと応答が平文で流れる。別のマシンから使うなら、nayaはlocalhostで待ち受けたまま、`ssh -L 8080:127.0.0.1:8080 ユーザー@ホスト` のようなSSHトンネルを使う。localhostでの待ち受けでは `Host` のポートも検査するので、手元のポートも同じ番号にする。
 
 ## Windowsのスクリプト
 
 Windows 11とWindows Server 2022以降のx64に対応する。スクリプトの `command` は、`device.cmd` のように**拡張子まで**書く。YAMLのパスは引用符なしか単一引用符で書く（二重引用符の中の `\` はエスケープになる）。
 
+> [!IMPORTANT]
+> スクリプト、設定ファイル、`naya.exe` は、**自分と管理者だけが書き込めるフォルダー**に置く。書き換えられると、その内容がnayaのユーザーの権限で実行される。LinuxとmacOSでも同じである。
+
+以下の例は `C:\naya` に置く。`C:\` の直下に作ったフォルダーは、既定では同じマシンの他の利用者も書き換えられることがある。`icacls C:\naya` で確かめ、`Authenticated Users` や `Users` に変更（`M`）、書き込み（`W`）、フル（`F`）があれば外す。親から継承した権限（`I`）は、`icacls C:\naya /inheritance:d` で継承を切ってから、`icacls C:\naya /remove:g "Authenticated Users"` のように外す。その後の保存には、管理者として開いたターミナルが必要になることがある。
+
 > [!WARNING]
-> バッチファイルでは、引数を必ず **`"%~1"`** と書く（2番目は `"%~2"`）。`%~1`、`%1`、`"%1"` では、nayaが許可した値でも引数が分かれたり、**別の命令が実行されたり**する。nayaはこれを防げない。
+> バッチファイルでは、引数を必ず **`"%~1"`** と書く（2番目は `"%~2"`）。`%~1`、`%1`、`"%1"` では、nayaが許可した値でも引数が分かれたり、**別の命令が実行されたり**する。nayaはこれを防げない。変数に入れる場合は `set "id=%~1"` とし、使うときも `"%id%"` と引用符で囲む。
 
 良い例。`C:\naya\device.cmd` として保存する。
 
@@ -359,6 +374,7 @@ exit /b 0
 <!-- bad: device-bad.cmd -->
 ```bat
 @echo off
+rem BAD: do not use
 if %~1==dev-0 exit /b 3
 ```
 
@@ -434,6 +450,8 @@ operations:
         status: {type: string}
 ```
 
+起動する前に、Windows PowerShell 5.1の `Get-ExecutionPolicy` で実行ポリシーを確かめる。Windows 11の既定では `.ps1` の実行が禁止されている（`Restricted`）ことがあり、その場合 `get_service` は `EXECUTION_FAILED` になる。変え方は[下の規則](#スクリプトを書くときの規則)を参照。
+
 <!-- run: powershell serve-scripts -->
 ```powershell
 .\naya.exe serve -c scripts.yaml
@@ -498,11 +516,12 @@ Invoke-RestMethod http://127.0.0.1:8080/services/EventLog
 
 ### スクリプトを書くときの規則
 
-- **終了コード** — 0だけが成功になる。別のプログラムを呼ぶ場合は、その直後に、バッチでは `exit /b %ERRORLEVEL%`、PowerShellでは `exit $LASTEXITCODE` と書く。PowerShellでは `$ErrorActionPreference = 'Stop'` も書く。ないと、失敗しても0で終わることがある。
+- **終了コード** — 0だけが成功になる。別のプログラムを呼ぶ場合は、その直後に、バッチでは `exit /b %ERRORLEVEL%`、PowerShellでは `exit $LASTEXITCODE` と書く。`%ERRORLEVEL%` は括弧のブロックの中では古い値になるので、ブロックの外に書くか、`exit /b` だけにする。PowerShellでは `$ErrorActionPreference = 'Stop'` も書く。ないと、失敗しても0で終わることがある。
 - **出力** — UTF-8に限る。例のように `chcp 65001` か `[Console]::OutputEncoding` で設定する。
 - **JSON** — バッチは値をエスケープしない。例のように `pattern` で `"` や `\` を除くか、`format: text` を使う。PowerShellでは `ConvertTo-Json -Compress` を使う。
 - **ファイルの文字コード** — Windows PowerShell 5.1は、BOMのないUTF-8をANSIとして読む。`.ps1` に日本語を書くなら、BOM付きUTF-8で保存する。
-- **PowerShellの引数** — `-Name` と `"{{name}}"` を別の引数にする。`-Name:{{name}}` とつなげると、値が空になりうる場合に起動エラーになる。
+- **PowerShellの引数** — `-Name` と `"{{name}}"` を別の引数にする。`-Name:` は次の引数を値として取り込むので、固定の引数でも起動エラーになる。`-Name:{{name}}` も、値が空になりうる場合は同じである。
+- **ワイルドカード** — `Get-Service -Name` など多くのコマンドレットは、値の `*` `?` `[` を展開する。例の `pattern` はこれらを除いている。
 - **実行ポリシー** — nayaは変更も回避もしない。`Get-ExecutionPolicy -List` で確認し、変えるかどうかは組織の方針に従って自分で決める。禁止されていれば `EXECUTION_FAILED` になる。
 
 次の入力値は、`pattern` が許していても400になる。この制約はOpenAPIにも現れる。
@@ -513,14 +532,14 @@ Invoke-RestMethod http://127.0.0.1:8080/services/EventLog
 | `.ps1` | `"` を含む値、`\` で終わる値、引数の先頭で `–` `—` `―` から始まる値 |
 | 共通（CLI全般） | 制御文字を含む値、引数の先頭で `-` から始まる値 |
 
-設定に書く固定の引数にも似た制限があり、違反は起動エラーになる。**`pwsh` では `.ps1` の行の制約が自動では加わらず、`-Name:{{name}}` も起動エラーにならない**ので、`pattern` で絞る。
+設定に書く固定の引数にも似た制限があり、違反は起動エラーになる。**`pwsh` では `.ps1` の行の制約が自動では加わらず、`-Name:` や `-Name:{{name}}` も起動エラーにならない**ので、`pattern` で絞る。
 
 ### その他の注意
 
 詳しくは [SPEC.md](SPEC.md) §7.4を参照。
 
 - **環境変数** — `SystemRoot` や `TEMP` など動作に必要なものは常に渡す。`explicit` では `USERPROFILE` などを存在しないパスにし、`PATH` を `System32` とWindowsのディレクトリに絞る。
-- **プログラムの検索** — `NoDefaultCurrentDirectoryInExePath=1` を常に渡すので、バッチから呼ぶプログラムは作業ディレクトリからは探されない。`PATH` に置くか、絶対パスで書く。
+- **プログラムの検索** — `NoDefaultCurrentDirectoryInExePath=1` を常に渡すので、バッチファイルから名前だけで呼ぶプログラムを、`cmd.exe` が作業ディレクトリから自動で探すことはない。ただし、`PATH` に `.` などの相対パスがあれば、そこから探されうる。`PATH` には絶対パスだけを書くか、プログラムを絶対パスで呼ぶ。
 - **コンソール** — 非表示の専用コンソールで動き、標準入力は閉じている。入力を待つスクリプトは使えない。
 - **コードページ** — 引数をシステムのコードページで受け取るプログラムでは、全角の `＂` や `－` が `"` や `-` に変わり、引数が分かれることがある。`pattern` でASCIIに絞る。
 - **空の引数** — PowerShell 5.1は、別のプログラムを呼ぶときに空文字の引数を落とす。
@@ -533,11 +552,12 @@ Invoke-RestMethod http://127.0.0.1:8080/services/EventLog
 | 症状 | 主な原因 | 直し方 |
 |---|---|---|
 | 起動エラー: `command` を解決できない | `PATH` にない。Windowsで拡張子がない | `--check-env` で確かめ、絶対パスか拡張子まで書く |
-| 起動エラー: 環境変数がない | `secret_env` や `from_env` の変数が未設定。秘密が短すぎる | `serve` と同じターミナルで設定する。秘密は8バイト以上にする |
+| 起動エラー: 環境変数がない | `secret_env` や `from_env` の変数が未設定。秘密が短すぎる | `serve` と同じターミナルで設定する。秘密は8バイト以上、`server.auth` のトークンは16バイト以上にする |
+| 起動エラー: 待ち受けできない | ポートの競合。前の `serve` が動いたままのことが多い | 前の `serve` をCtrl+Cで止めるか、`listen` のポートを変える |
 | 起動エラー: スキーマ、YAML | `maxLength` や `pattern` の不足、未定義の項目、引用符のない `10` など | 表示された位置を直す |
 | 400 `INVALID_INPUT` | 入力の不足、`pattern` 違反、未定義のクエリ | `details` の `field` と `rule` を見る。`rule` が `not` なら、上の表などの禁止文字である |
 | 401 `UNAUTHORIZED` | `server.auth` のトークンがないか違う | `Authorization: Bearer ...` を付ける |
-| 403 `FORBIDDEN` | Webページからの呼び出し、`Host` の不一致 | `curl` などから、`127.0.0.1` か `localhost` と待ち受けポートで直接呼ぶ |
+| 403 `FORBIDDEN` | Webページからの呼び出し、`Host` の不一致（localhostで待ち受ける場合） | `curl` などから、`127.0.0.1` か `localhost` と待ち受けポートで直接呼ぶ |
 | 502 `EXECUTION_FAILED` | 終了コードが0でない、起動できない、実行ポリシー | `details.exit_code` を見て、同じコマンドを手で実行する |
 | 502 `EXTRACTION_FAILED` | 出力が空、JSONでない、UTF-8でない。抽出結果が1個でない | 実際の出力と `format`、`extract` を比べる |
 | 502 `INVALID_OUTPUT` | 抽出結果が `output` に合わない。応答に秘密が含まれる | `output` の型と `required` を見直す |

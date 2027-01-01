@@ -1,6 +1,7 @@
 package config
 
 import (
+	"maps"
 	"regexp/syntax"
 	"slices"
 	"strconv"
@@ -86,11 +87,11 @@ func (d *decoder) scriptArgs(n *yaml.Node, path string, c *CLI, input *schema.Sc
 		if endsWithBackslash(t, input) {
 			d.errorf(n, path, `an argument of a script must not end with \, also when placeholders after it are empty`)
 		}
-		if c.Script == PowerShell && canBe(t, "--%", input) {
+		if c.Script == PowerShell && canBe(t, "--%", input, nil) {
 			d.errorf(n, path, "an argument of a PowerShell script must not be --%%")
 		}
 		if c.Script == PowerShell && takesNext(t, input) {
-			d.errorf(n, path, "PowerShell would take the next argument as the value if this one expands to a name that ends with its first colon, such as -Name: with an empty value; set minLength: 1, restrict the pattern, or pass the name and the value as separate arguments")
+			d.errorf(n, path, "PowerShell would take the next argument as the value if this one is, or expands to, a name that ends with its first colon, such as -Name:; pass the name without the colon and the value as separate arguments, or make sure that a value always follows the colon (minLength: 1 or a stricter pattern)")
 		}
 	}
 }
@@ -102,7 +103,7 @@ func endsWithBackslash(t Template, input *schema.Schema) bool {
 		if t[i].Var == "" {
 			return strings.HasSuffix(t[i].Literal, `\`)
 		}
-		if !canBe(t[i:i+1], "", input) {
+		if !canBe(t[i:i+1], "", input, nil) {
 			return false
 		}
 	}
@@ -110,35 +111,42 @@ func endsWithBackslash(t Template, input *schema.Schema) bool {
 }
 
 // canBe reports whether t can expand to text, which must not be something an
-// integer or boolean expands to. Repeated placeholders count as independent.
-func canBe(t Template, text string, input *schema.Schema) bool {
+// integer or boolean expands to. values holds what the placeholders before t
+// stand for, so that a repeated one has the same value everywhere.
+func canBe(t Template, text string, input *schema.Schema, values map[string]string) bool {
 	if len(t) == 0 {
 		return text == ""
 	}
 	if t[0].Var == "" {
 		rest, ok := strings.CutPrefix(text, t[0].Literal)
-		return ok && canBe(t[1:], rest, input)
+		return ok && canBe(t[1:], rest, input, values)
+	}
+	if value, ok := values[t[0].Var]; ok {
+		rest, ok := strings.CutPrefix(text, value)
+		return ok && canBe(t[1:], rest, input, values)
 	}
 	s := input.Property(t[0].Var)
 	if !s.HasType("string") {
 		return false
 	}
 	for i := range len(text) + 1 {
-		if s.Validate(text[:i]) == nil && canBe(t[1:], text[i:], input) {
+		if s.Validate(text[:i]) != nil {
+			continue
+		}
+		bound := map[string]string{t[0].Var: text[:i]}
+		maps.Copy(bound, values)
+		if canBe(t[1:], text[i:], input, bound) {
 			return true
 		}
 	}
 	return false
 }
 
-// takesNext reports whether placeholders in t can make it a dash, a name and a
-// final colon, the first one in t. PowerShell then binds the next argument to
-// that name. Where a pattern is hard to judge, the answer is true. Repeated
+// takesNext reports whether t is, or can expand to, a dash, a name and a final
+// colon, the first one in t. PowerShell then binds the next argument to that
+// name. Where a pattern is hard to judge, the answer is true. Repeated
 // placeholders count as independent.
 func takesNext(t Template, input *schema.Schema) bool {
-	if !slices.ContainsFunc(t, func(p Segment) bool { return p.Var != "" }) {
-		return false // the same for every input
-	}
 	// What the text so far can be: empty, a dash and no colon, or complete.
 	empty, open, complete := true, false, false
 	for _, part := range t {
