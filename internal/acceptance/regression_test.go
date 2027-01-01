@@ -60,24 +60,6 @@ func TestRES09_DeadlineCoversHeavyProcessing(t *testing.T) {
 	}
 }
 
-// established reports whether naya's side of a connection is still open. The
-// client cannot tell without reading, which would defeat the test.
-func established(t *testing.T, serverPort, clientPort int) bool {
-	t.Helper()
-	b, err := os.ReadFile("/proc/net/tcp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) > 3 && strings.HasSuffix(f[1], fmt.Sprintf(":%04X", serverPort)) &&
-			strings.HasSuffix(f[2], fmt.Sprintf(":%04X", clientPort)) && f[3] == "01" {
-			return true
-		}
-	}
-	return false
-}
-
 func TestOPS_ClientThatDoesNotReadIsDisconnected(t *testing.T) {
 	t.Parallel()
 	const size = 15 << 20
@@ -99,10 +81,10 @@ func TestOPS_ClientThatDoesNotReadIsDisconnected(t *testing.T) {
 	}
 	waitFor(t, 10*time.Second, "the operation has run", func() bool { return u.count() == 1 })
 	clientPort := conn.LocalAddr().(*net.TCPAddr).Port
-	if !established(t, p.port, clientPort) {
+	if !tcpTable(t).established(p.port, clientPort) {
 		t.Fatal("the connection is not visible before the check")
 	}
-	waitFor(t, 16*time.Second, "the stalled connection is closed", func() bool { return !established(t, p.port, clientPort) })
+	waitFor(t, 16*time.Second, "the stalled connection is closed", func() bool { return !tcpTable(t).established(p.port, clientPort) })
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if n, _ := io.Copy(io.Discard, conn); n >= size {
 		t.Errorf("read %d bytes: the response was complete, so nothing stalled", n)

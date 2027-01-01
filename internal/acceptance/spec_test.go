@@ -281,7 +281,7 @@ func TestCLI11_LeftoverAfterSuccessIsStopped(t *testing.T) {
 	if len(d.events(t, "grandchild")) != 1 {
 		t.Fatal("the leftover process was not started")
 	}
-	wantGroupGone(t, d.only(t).Pgid, time.Second)
+	wantGroupGone(t, d, d.only(t).Pgid, time.Second)
 }
 
 // §12: the error answers of every operation.
@@ -468,49 +468,6 @@ func TestCFG13_HeaderSecretsAreSendable(t *testing.T) {
 	}
 }
 
-// §14: problems below a request are logged with fixed words. Running out of
-// file descriptors is one that can be caused from outside.
-func TestSEC07_ConnectionProblemsHaveFixedWords(t *testing.T) {
-	t.Parallel()
-	cfg := baseHTTP()
-	setPath(cfg, "operations.0.http.base_url", newUpstream(t, nil).URL)
-	p := start(t, cfg, options{wrap: []string{"/bin/sh", "-c", `ulimit -n 24; exec "$@"`, "sh"}})
-	p.startup(t) // naya listens slightly before it logs that it does
-	before := len(p.logLines(t))
-	var conns []net.Conn
-	defer func() {
-		for _, c := range conns {
-			c.Close()
-		}
-	}()
-	for range 40 {
-		c, err := net.DialTimeout("tcp", p.addr, 2*time.Second)
-		if err != nil {
-			t.Fatal(err)
-		}
-		conns = append(conns, c)
-	}
-	waitFor(t, 5*time.Second, "the problem is logged", func() bool { return len(p.logLines(t)) > before })
-	words := map[string]bool{}
-	for _, m := range p.logLines(t)[before:] {
-		delete(m, "time")
-		words[mustJSON(m)] = true
-	}
-	if len(words) != 1 {
-		t.Errorf("the records differ: %v", words)
-	}
-	for w := range words {
-		mustNotContain(t, "log record", strings.ToLower(w), "accept", "too many", "open files", fmt.Sprint(p.port), "retrying")
-	}
-	for _, c := range conns {
-		c.Close()
-	}
-	waitFor(t, 10*time.Second, "naya serves again", func() bool {
-		r, err := p.send(request{target: "/items/a1"})
-		return err == nil && r.status == 200
-	})
-}
-
 // startup returns the log record that naya writes when it listens.
 func (p *proc) startup(t *testing.T) M {
 	t.Helper()
@@ -544,16 +501,16 @@ func TestSEC07_StartupLogShowsCommands(t *testing.T) {
 	b := cliOp("cli_by_path", "/b", second.exe, A{"other-argument"}, env(second), nil)
 	b["cli"].(M)["env"].(M)["KEY_VAR"] = M{"secret_env": "KEY"}
 	p := start(t, config(a, httpOp("web", "/web", deadBase, "/x", nil), b),
-		options{env: map[string]string{"PATH": first.dir + ":/usr/bin", "KEY": secret, "SOURCE_VAR": "copied-env-value"}})
+		options{env: map[string]string{"PATH": pathList(first.dir, baseEnviron(t)["PATH"]), "KEY": secret, "SOURCE_VAR": "copied-env-value"}})
 
 	// The key is not specified; the association of ID and path is.
 	record := p.startup(t)
 	want := mustJSON(M{"cli_by_name": first.exe, "cli_by_path": second.exe})
-	if !slices.ContainsFunc(names(record), func(k string) bool { return mustJSON(record[k]) == want }) {
+	if !slices.ContainsFunc(names(record), func(k string) bool { return sameText(mustJSON(record[k]), want) }) {
 		t.Errorf("startup record %s lacks %s", mustJSON(record), want)
 	}
-	mustNotContain(t, "startup log", p.stderr.String(), "visible-argument", "--id", "literal-argument", "other-argument",
-		"fixed-env-value", "copied-env-value", secret, first.log, second.log)
+	mustNotContain(t, "startup log", p.stderr.String(), append(spellings(first.log, second.log), "visible-argument", "--id",
+		"literal-argument", "other-argument", "fixed-env-value", "copied-env-value", secret)...)
 }
 
 // §7.3 with §10.3: even a path does not bring a managed secret into the log.
@@ -565,10 +522,8 @@ func TestSEC07_SecretInCommandPathIsNotLogged(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	exe := filepath.Join(dir, "tool")
-	if err := os.Link(dummyBin, exe); err != nil {
-		t.Fatal(err)
-	}
+	exe := filepath.Join(dir, "tool"+exeSuffix)
+	placeDummy(t, exe)
 	env := d.env(M{"stdout": "{}"})
 	env["K"] = M{"secret_env": "KEY"}
 	p := start(t, config(cliOp("run", "/run", exe, A{}, env, nil)), options{debug: true, env: map[string]string{"KEY": secret}})
@@ -631,12 +586,7 @@ func TestCFG_ValidVariants(t *testing.T) {
 			wantOK(t, p.get(t, "/run"))
 			got := d.only(t).Env
 			for name, want := range map[string]string{"PATH": "/own/path", "USER": "own-user"} {
-				var values []string
-				for _, e := range got {
-					if v, ok := strings.CutPrefix(e, name+"="); ok {
-						values = append(values, v)
-					}
-				}
+				values := envValues(got, name)
 				if !slices.Equal(values, []string{want}) {
 					t.Errorf("%s = %q, want %q once", name, values, want)
 				}

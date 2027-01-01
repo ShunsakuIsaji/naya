@@ -31,7 +31,7 @@ func TestRES02_ExtractionHasNoOtherSources(t *testing.T) {
 		}
 	}
 	env := map[string]string{"HOME": home, "NAYA_VISIBLE": mark, "JQ_LIBRARY_PATH": home}
-	quoted := func(p string) string { return `"` + p + `"` }
+	quoted := func(p string) string { return mustJSON(p) } // jq texts are written like those of JSON
 	for name, c := range map[string]struct {
 		extract string
 		empty   string // the only acceptable success, if any
@@ -58,7 +58,7 @@ func TestRES02_ExtractionHasNoOtherSources(t *testing.T) {
 			p := launch(t, text, port, options{env: env})
 			waitFor(t, 15*time.Second, "naya listens or exits", func() bool { return !p.running() || p.accepts() })
 			if !p.running() {
-				if code := p.cmd.ProcessState.ExitCode(); code != 1 || strings.Contains(p.stderr.String(), addrInUse) {
+				if code := p.cmd.ProcessState.ExitCode(); code != 1 || portTaken(p.stderr.String()) {
 					t.Fatalf("exit code = %d for another reason: %s", code, p.stderr)
 				}
 				if out := p.stderr.String(); !strings.Contains(out, "extract") {
@@ -67,7 +67,7 @@ func TestRES02_ExtractionHasNoOtherSources(t *testing.T) {
 				return
 			}
 			r := p.get(t, "/get")
-			mustNotContain(t, "response", r.all(), mark, home)
+			mustNotContain(t, "response", r.all(), append(spellings(home), mark)...)
 			if r.status == 200 && c.empty != "" {
 				wantBody(t, r, c.empty)
 			} else {

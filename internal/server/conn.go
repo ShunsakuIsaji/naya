@@ -3,6 +3,7 @@ package server
 import (
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -14,6 +15,14 @@ const (
 	// lingerTimeout bounds how long a client may take to close after it was
 	// told that the connection ends.
 	lingerTimeout = 500 * time.Millisecond
+
+	// Windows accepts a send of any size as a whole while less than the send
+	// buffer is waiting, so that a large response would never block. Together,
+	// these bound what it holds for a client that does not read. Setting the
+	// buffer also stops Windows from enlarging it. It limits the throughput to
+	// its size per round trip, so it is not smaller.
+	windowsMaxSend    = 64 << 10
+	windowsSendBuffer = 1 << 20
 )
 
 // clientConn detects that the client has disconnected while an operation runs
@@ -56,6 +65,9 @@ func (l clientListener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	if runtime.GOOS == "windows" {
+		c.SetWriteBuffer(windowsSendBuffer)
+	}
 	return &clientConn{TCPConn: c}, nil
 }
 
@@ -97,7 +109,16 @@ func (c *clientConn) Write(p []byte) (int, error) {
 		c.SetWriteDeadline(now.Add(writeTimeout))
 		c.SetReadDeadline(now.Add(bodyTimeout))
 	}
-	return c.TCPConn.Write(p)
+	if runtime.GOOS != "windows" {
+		return c.TCPConn.Write(p)
+	}
+	for n := 0; ; {
+		m, err := c.TCPConn.Write(p[n:min(n+windowsMaxSend, len(p))])
+		n += m
+		if err != nil || n == len(p) {
+			return n, err
+		}
+	}
 }
 
 // beginHeader starts the time limit for a header. c.mu must be held.

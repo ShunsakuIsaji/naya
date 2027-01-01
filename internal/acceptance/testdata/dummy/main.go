@@ -2,7 +2,8 @@
 //
 // Its behavior is a JSON object taken from the DUMMY environment variable, or
 // from "<executable>.json" when the variable is absent. It never relies on
-// any other part of its environment.
+// any other part of its environment. "@FILE" in DUMMY names a file with the
+// object, because a variable has at most 32767 characters on Windows.
 package main
 
 import (
@@ -13,8 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"strings"
-	"syscall"
+	"strconv"
 	"time"
 )
 
@@ -33,8 +33,9 @@ type behavior struct {
 	Hang        bool   `json:"hang"`         // never finish, without any output
 	Linger      bool   `json:"linger"`       // never finish after writing the output
 	Grandchild  bool   `json:"grandchild"`   // leave a sleeping child that holds stdout
+	Depth       int    `json:"depth"`        // with Grandchild: how many generations, each holding stdout (default 1)
 	Leftover    bool   `json:"leftover"`     // leave a sleeping child without any inherited stream
-	Escaped     bool   `json:"escaped"`      // like Grandchild, but in a session of its own
+	Escaped     bool   `json:"escaped"`      // like Grandchild, but in a session of its own (not on Windows)
 	Stubborn    bool   `json:"stubborn"`     // ignore every signal that can be ignored, as do its children
 	CloseStdout bool   `json:"close_stdout"` // close stdout after the output
 	LateStdout  string `json:"late_stdout"`  // leave a child that writes this to stdout once LateFile exists
@@ -49,6 +50,20 @@ func main() {
 	if len(os.Args) == 2 && os.Args[1] == "grandchild-sleep" {
 		select {}
 	}
+	if len(os.Args) == 4 && os.Args[1] == "grandchild-tree" {
+		exe, err := os.Executable()
+		check(err)
+		depth, err := strconv.Atoi(os.Args[2])
+		check(err)
+		c := family(exe, depth, os.Args[3])
+		c.Stdout, c.Stderr = os.Stdout, os.Stderr
+		check(c.Start())
+		record(os.Args[3], map[string]any{"event": "grandchild", "pid": c.Process.Pid})
+		select {}
+	}
+	if systemRole() {
+		return
+	}
 	if len(os.Args) == 4 && os.Args[1] == "grandchild-late" {
 		await(os.Args[2])
 		io.WriteString(os.Stdout, os.Args[3])
@@ -61,21 +76,20 @@ func main() {
 	if len(raw) == 0 {
 		raw, err = os.ReadFile(exe + ".json")
 		check(err)
+	} else if raw[0] == '@' {
+		raw, err = os.ReadFile(string(raw[1:]))
+		check(err)
 	}
 	var b behavior
 	check(json.Unmarshal(raw, &b))
 
-	environ, err := os.ReadFile("/proc/self/environ")
-	check(err)
-	var env []string
-	if s := strings.TrimSuffix(string(environ), "\x00"); s != "" {
-		env = strings.Split(s, "\x00")
-	}
 	cwd, _ := os.Getwd()
-	record(b.Log, map[string]any{
-		"event": "start", "pid": os.Getpid(), "pgid": syscall.Getpgrp(),
-		"argv": os.Args, "env": env, "exe": exe, "cwd": cwd,
-	})
+	start := map[string]any{
+		"event": "start", "pid": os.Getpid(), "ppid": os.Getppid(),
+		"argv": os.Args, "env": environ(), "exe": exe, "cwd": cwd,
+	}
+	describe(start)
+	record(b.Log, start)
 
 	if b.Stubborn {
 		signal.Ignore() // inherited by the children
@@ -85,7 +99,7 @@ func main() {
 		record(b.Log, map[string]any{"event": "stdin", "bytes": len(in), "ok": err == nil})
 	}
 	if b.Grandchild || b.Leftover || b.Escaped || b.LateStdout != "" {
-		c := exec.Command(exe, "grandchild-sleep")
+		c := family(exe, max(b.Depth, 1), b.Log)
 		if b.LateStdout != "" {
 			c = exec.Command(exe, "grandchild-late", b.LateFile, b.LateStdout)
 		}
@@ -93,7 +107,9 @@ func main() {
 			c.Stdout = os.Stdout
 			c.Stderr = os.Stderr
 		}
-		c.SysProcAttr = &syscall.SysProcAttr{Setsid: b.Escaped}
+		if b.Escaped {
+			escape(c)
+		}
 		check(c.Start())
 		record(b.Log, map[string]any{"event": "grandchild", "pid": c.Process.Pid})
 	}
@@ -135,6 +151,15 @@ func main() {
 	}
 	record(b.Log, map[string]any{"event": "finish"})
 	os.Exit(b.Exit)
+}
+
+// family is the command for a process that sleeps, below which depth-1 further
+// generations do the same.
+func family(exe string, depth int, log string) *exec.Cmd {
+	if depth > 1 {
+		return exec.Command(exe, "grandchild-tree", strconv.Itoa(depth-1), log)
+	}
+	return exec.Command(exe, "grandchild-sleep")
 }
 
 func await(path string) {

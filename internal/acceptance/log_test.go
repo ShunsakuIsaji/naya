@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -36,13 +35,13 @@ func (p *proc) wholeLog(t *testing.T) []M {
 // SEC-07, SPEC §14: the lines of a shutdown are JSON as well.
 func TestSEC07_ShutdownIsLoggedAsJSON(t *testing.T) {
 	t.Parallel()
-	for name, sig := range map[string]syscall.Signal{"SIGTERM": syscall.SIGTERM, "SIGINT": syscall.SIGINT} {
+	for name, stop := range stopSignals {
 		t.Run(name+"_idle", func(t *testing.T) {
 			t.Parallel()
 			p := start(t, baseHTTP(), options{})
 			p.startup(t)
 			wantError(t, p.get(t, "/none"), 404, "OPERATION_NOT_FOUND")
-			if err := p.cmd.Process.Signal(sig); err != nil {
+			if err := stop(p); err != nil {
 				t.Fatal(err)
 			}
 			waitExit(t, p, 5*time.Second)
@@ -56,12 +55,12 @@ func TestSEC07_ShutdownIsLoggedAsJSON(t *testing.T) {
 		op["timeout"] = "60s"
 		p := start(t, config(op), options{debug: true})
 		q := p.async(request{target: "/run", timeout: 30 * time.Second})
-		waitFor(t, 5*time.Second, "the grandchild is running", func() bool { return len(d.events(t, "grandchild")) == 1 })
-		if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		waitFor(t, startLimit, "the grandchild is running", func() bool { return len(d.events(t, "grandchild")) == 1 })
+		if err := p.stop(); err != nil {
 			t.Fatal(err)
 		}
 		waitExit(t, p, 15*time.Second)
-		wantGroupGone(t, d.only(t).Pgid, time.Second) // although it ignores SIGTERM (§11)
+		wantGroupGone(t, d, d.only(t).Pgid, time.Second) // although it ignores SIGTERM (§11)
 		e := wantError(t, q.wait(t), 500, "INTERNAL_ERROR")
 		n := 0
 		for _, m := range p.wholeLog(t) {
@@ -259,7 +258,7 @@ func TestSEC07_RequestRecordItems(t *testing.T) {
 				} else {
 					v = time.Duration(numbers(records[id])[k] * float64(unit))
 				}
-				return v < 0 || v > took[id] || id == "slow" && v < 690*time.Millisecond
+				return v < 0 || v > took[id]+clockTick || id == "slow" && v < 690*time.Millisecond-clockTick
 			})
 		})
 	}) {
@@ -314,7 +313,7 @@ func TestSEC05_DebugAddsOnlyFailedStderr(t *testing.T) {
 		p.logFor(t, r.header.Get("X-Request-Id"))
 	}
 	waitFor(t, 3*time.Second, "the stderr of the failure is logged", func() bool { return strings.Contains(p.stderr.String(), "STDERR-exit") })
-	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := p.stop(); err != nil {
 		t.Fatal(err)
 	}
 	waitExit(t, p, 5*time.Second)
@@ -354,7 +353,7 @@ func TestSEC05_DebugShowsHeadOfTimedOutStderr(t *testing.T) {
 	key := unique("key-")
 	op := func(id string, b M) M {
 		o := cliOp(id, "/"+id, d.exe, A{}, d.env(b), nil)
-		o["timeout"] = "2s"
+		o["timeout"] = (2 * cliTimeout).String()
 		return o
 	}
 	long := func(id string, n int) string { return "HEAD-" + id + strings.Repeat("y", n) + "TAIL-" + id }

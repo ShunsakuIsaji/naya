@@ -139,18 +139,49 @@ func parentEnv() map[string]string {
 	}
 }
 
+// wantEnv checks that the child got exactly these variables, each once.
 func wantEnv(t *testing.T, got []string, want map[string]string) {
 	t.Helper()
-	var list []string
+	ok := len(got) == len(want)
 	for k, v := range want {
-		list = append(list, k+"="+v)
+		ok = ok && slices.Equal(envValues(got, k), []string{v})
 	}
-	got = slices.Clone(got)
-	slices.Sort(got)
-	slices.Sort(list)
-	if !slices.Equal(got, list) {
+	if !ok {
+		var list []string
+		for k, v := range want {
+			list = append(list, k+"="+v)
+		}
+		got = slices.Clone(got)
+		slices.Sort(got)
+		slices.Sort(list)
 		t.Errorf("child environment:\n got %q\nwant %q", got, list)
 	}
+}
+
+// envValues returns every value of a variable, as the system compares names.
+func envValues(env []string, name string) []string {
+	var out []string
+	for _, e := range env {
+		if k, v, ok := strings.Cut(e, "="); ok && sameText(k, name) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// missingPath returns the value of a variable that must name a path that does
+// not exist.
+func missingPath(t *testing.T, env []string, name string) string {
+	t.Helper()
+	values := envValues(env, name)
+	if len(values) != 1 || values[0] == "" {
+		t.Errorf("%s = %q, want one path", name, values)
+		return ""
+	}
+	if _, err := os.Stat(values[0]); !os.IsNotExist(err) {
+		t.Errorf("%s %q exists (%v)", name, values[0], err)
+	}
+	return values[0]
 }
 
 func TestCLI06_AmbientEnvironment(t *testing.T) {
@@ -164,14 +195,16 @@ func TestCLI06_AmbientEnvironment(t *testing.T) {
 	op["cli"].(M)["credentials"] = "ambient"
 	op["cli"].(M)["env"].(M)["DUMMY"] = M{"value": d.behavior(M{"stdout": "{}"})}
 	penv := parentEnv()
-	penv["HOME"], penv["USER"], penv["PATH"] = t.TempDir(), "someone", "/usr/bin:/bin:/opt/none"
+	for k, v := range ambientVariables(t) {
+		penv[k] = v
+	}
 	penv["BLANK_SOURCE_VAR"] = ""
 	p := start(t, config(op), options{env: penv})
 	wantOK(t, p.get(t, "/run"))
-	wantEnv(t, d.only(t).Env, map[string]string{
-		"HOME": penv["HOME"], "USER": "someone", "PATH": penv["PATH"],
-		"FIXED": "v1", "COPIED": "from-parent", "BLANK": "", "DUMMY": d.behavior(M{"stdout": "{}"}),
-	})
+	got := d.only(t).Env
+	want := expectedEnviron(t, "ambient", penv, got)
+	want["FIXED"], want["COPIED"], want["BLANK"], want["DUMMY"] = "v1", "from-parent", "", d.behavior(M{"stdout": "{}"})
+	wantEnv(t, got, want)
 }
 
 // Without HOME, USER and PATH the child environment is empty, which must not
@@ -189,14 +222,17 @@ func TestCLI06_AmbientWithoutBaseVariables(t *testing.T) {
 			op := cliOp("run", "/run", d.exe, A{}, fixed, nil)
 			op["cli"].(M)["credentials"] = "ambient"
 			penv := parentEnv()
-			penv["HOME"], penv["USER"], penv["PATH"] = unset, unset, unset
+			for _, k := range inheritedVariables {
+				penv[k] = unset
+			}
 			p := start(t, config(op), options{env: penv})
 			wantOK(t, p.get(t, "/run"))
-			want := map[string]string{}
+			got := d.only(t).Env
+			want := expectedEnviron(t, "ambient", penv, got)
 			if fixed != nil {
 				want["FIXED"] = "v1"
 			}
-			wantEnv(t, d.only(t).Env, want)
+			wantEnv(t, got, want)
 		})
 	}
 }
@@ -208,24 +244,36 @@ func TestCLI07_ExplicitEnvironment(t *testing.T) {
 	behavior := d.behavior(M{"stdout": "{}"})
 	env := M{"DUMMY": M{"value": behavior}, "FIXED": M{"value": "v1"}, "COPIED": M{"from_env": "SOURCE_VAR"}, "KEY": M{"secret_env": "MY_SECRET"}}
 	penv := parentEnv()
+	// naya has everything that `ambient` would pass on, HOMEDRIVE, HOMEPATH and
+	// USERNAME on Windows among it.
+	for k, v := range ambientVariables(t) {
+		penv[k] = v
+	}
 	penv["MY_SECRET"] = secret
 	p := start(t, config(cliOp("run", "/run", d.exe, A{}, env, nil)), options{env: penv})
 	wantOK(t, p.get(t, "/run"))
 	got := d.only(t).Env
-	home := ""
-	for _, e := range got {
-		if v, ok := strings.CutPrefix(e, "HOME="); ok {
-			home = v
-		}
+	want := expectedEnviron(t, "explicit", penv, got)
+	want["DUMMY"], want["FIXED"], want["COPIED"], want["KEY"] = behavior, "v1", "from-parent", secret
+	wantEnv(t, got, want)
+}
+
+// What naya itself lacks is not made up, apart from HOME and PATH and, on
+// Windows, the other replaced paths of SPEC §7.4.
+func TestCLI07_ExplicitWithoutBaseVariables(t *testing.T) {
+	t.Parallel()
+	d := newDummy(t, "tool")
+	behavior := d.behavior(M{"stdout": "{}"})
+	penv := parentEnv()
+	for _, k := range inheritedVariables {
+		penv[k] = unset
 	}
-	if home == "" {
-		t.Error("HOME is not set")
-	} else if _, err := os.Stat(home); !os.IsNotExist(err) {
-		t.Errorf("HOME %q exists (%v)", home, err)
-	}
-	wantEnv(t, got, map[string]string{
-		"HOME": home, "PATH": "/usr/bin:/bin", "DUMMY": behavior, "FIXED": "v1", "COPIED": "from-parent", "KEY": secret,
-	})
+	p := start(t, config(cliOp("run", "/run", d.exe, A{}, M{"DUMMY": M{"value": behavior}}, nil)), options{env: penv})
+	wantOK(t, p.get(t, "/run"))
+	got := d.only(t).Env
+	want := expectedEnviron(t, "explicit", penv, got)
+	want["DUMMY"] = behavior
+	wantEnv(t, got, want)
 }
 
 func TestCLI08_CommandIsResolvedAtStartup(t *testing.T) {
@@ -233,15 +281,12 @@ func TestCLI08_CommandIsResolvedAtStartup(t *testing.T) {
 	first := t.TempDir()
 	d := newDummy(t, "naya-dummy-tool")
 	p := start(t, config(cliOp("run", "/run", "naya-dummy-tool", A{}, d.env(M{"echo": true}), nil)),
-		options{env: map[string]string{"PATH": first + ":" + d.dir}})
+		options{env: map[string]string{"PATH": pathList(first, d.dir)}})
 	wantOK(t, p.get(t, "/run"))
-	planted := filepath.Join(first, "naya-dummy-tool")
-	if err := os.Link(dummyBin, planted); err != nil {
-		t.Fatal(err)
-	}
+	placeDummy(t, filepath.Join(first, "naya-dummy-tool"+exeSuffix))
 	wantOK(t, p.get(t, "/run"))
 	starts := d.starts(t)
-	if len(starts) != 2 || starts[0].Exe != d.exe || starts[1].Exe != d.exe {
+	if len(starts) != 2 || !sameText(starts[0].Exe, d.exe) || !sameText(starts[1].Exe, d.exe) {
 		t.Errorf("executed %+v, want %s twice", starts, d.exe)
 	}
 }
@@ -255,9 +300,7 @@ func TestCLI09_StdinIsClosed(t *testing.T) {
 	if len(in) != 1 || in[0].Bytes != 0 {
 		t.Errorf("stdin events = %+v, want EOF without data", in)
 	}
-	if cwd := d.only(t).Cwd; cwd != "/" {
-		t.Errorf("working directory = %q, want /", cwd)
-	}
+	wantRootDirectory(t, d.only(t))
 }
 
 func TestCLI10_NonZeroExit(t *testing.T) {
@@ -286,21 +329,19 @@ func TestCLI11_GrandchildHoldsStdout(t *testing.T) {
 			t.Parallel()
 			d := newDummy(t, "tool")
 			op := cliOp("run", "/run", d.exe, A{}, d.env(b), nil)
-			op["timeout"] = "1s"
+			op["timeout"] = cliTimeout.String()
 			p := start(t, config(op), options{})
 			r := p.get(t, "/run")
 			wantError(t, r, 504, "EXECUTION_TIMEOUT")
-			if r.took > 2*time.Second {
-				t.Errorf("answered after %v, want at most 2s", r.took)
+			if r.took > cliTimeout+time.Second {
+				t.Errorf("answered after %v, want at most %v", r.took, cliTimeout+time.Second)
 			}
 			s := d.only(t)
-			if s.Pgid == p.cmd.Process.Pid || s.Pgid != s.Pid {
-				t.Errorf("pid %d runs in group %d, want a dedicated group", s.Pid, s.Pgid)
-			}
+			wantOwnGroup(t, p, s)
 			if len(d.events(t, "grandchild")) != 1 {
 				t.Fatal("the grandchild was not started")
 			}
-			wantGroupGone(t, s.Pgid, time.Second)
+			wantGroupGone(t, d, s.Pgid, time.Second)
 		})
 	}
 }
@@ -318,13 +359,13 @@ func TestCLI12_ClientDisconnectStopsGroup(t *testing.T) {
 	if _, err := c.Write([]byte(request{method: "GET", target: "/run", host: p.addr}.wire())); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, 5*time.Second, "grandchild is running", func() bool { return len(d.events(t, "grandchild")) == 1 })
+	waitFor(t, startLimit, "grandchild is running", func() bool { return len(d.events(t, "grandchild")) == 1 })
 	pgid := d.only(t).Pgid
-	if len(groupMembers(pgid)) < 2 {
+	if len(groupMembers(d, pgid)) < 2 {
 		t.Fatal("process group is not running before the disconnect")
 	}
 	c.Close()
-	wantGroupGone(t, pgid, time.Second)
+	wantGroupGone(t, d, pgid, time.Second)
 	waitFor(t, 3*time.Second, "CANCELED in the log", func() bool { return strings.Contains(p.stderr.String(), "CANCELED") })
 }
 
@@ -354,7 +395,7 @@ func TestCLI13_OversizedStdout(t *testing.T) {
 		t.Errorf("answered after %v; the process was not cut off", r.took)
 	}
 	starts := d.starts(t)
-	wantGroupGone(t, starts[len(starts)-1].Pgid, time.Second)
+	wantGroupGone(t, d, starts[len(starts)-1].Pgid, time.Second)
 }
 
 func TestCLI14_LargeStderrDoesNotBlock(t *testing.T) {

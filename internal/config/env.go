@@ -6,18 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os/exec"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
-)
-
-const (
-	// noHome must never exist, so that tools cannot find stored credentials.
-	// Not even root can create entries in /proc, so a tool cannot make it.
-	noHome      = "/proc/nonexistent"
-	defaultPath = "/usr/bin:/bin"
 )
 
 // ResolveEnv reads secrets and variables and pins executables to absolute
@@ -56,24 +48,24 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 			continue
 		}
 		cli := o.CLI
-		p, err := exec.LookPath(cli.Command)
-		if err != nil || !filepath.IsAbs(p) {
-			fail("%s: command %q was not found as an executable on an absolute path", o.ID, cli.Command)
+		path, problem := resolveCommand(cli)
+		if problem != "" {
+			fail("%s: command %q %s", o.ID, cli.Command, problem)
 		}
-		cli.Path = p
+		cli.Path = path
 
-		env := map[string]string{"HOME": noHome, "PATH": defaultPath}
-		order := []string{"HOME", "PATH"}
-		if cli.Ambient {
-			env, order = map[string]string{}, nil
-			for _, k := range []string{"HOME", "USER", "PATH"} {
-				if v, ok := lookup(k); ok {
-					env[k] = v
-					order = append(order, k)
-				}
-			}
+		env, err := baseEnv(cli.Ambient, lookup)
+		if err != nil {
+			fail("%s: the environment of the command could not be determined", o.ID)
 		}
-		for _, e := range cli.Env {
+		for i, e := range cli.Env {
+			same := func(other EnvVar) bool { return sameEnvName(other.Name, e.Name) }
+			if slices.ContainsFunc(cli.Env[:i], same) {
+				fail("%s: cli.env: %s is set twice, as names are not case-sensitive", o.ID, e.Name)
+			}
+			if slices.ContainsFunc(reservedEnv, func(name string) bool { return sameEnvName(name, e.Name) }) {
+				fail("%s: cli.env: %s is controlled by naya and cannot be set", o.ID, e.Name)
+			}
 			v := e.Value
 			if e.Secret != nil {
 				secret(o.ID, e.Secret, minSecretLen, false)
@@ -84,15 +76,16 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 					fail("%s: environment variable %s is not set", o.ID, e.FromEnv)
 				}
 			}
-			if _, ok := env[e.Name]; !ok {
-				order = append(order, e.Name)
+			if at := slices.IndexFunc(env, same); at >= 0 {
+				env[at].Value = v
+			} else {
+				env = append(env, EnvVar{Name: e.Name, Value: v})
 			}
-			env[e.Name] = v
 		}
 		// Never nil: os/exec would then inherit the whole environment.
 		cli.Environ = []string{}
-		for _, k := range order {
-			cli.Environ = append(cli.Environ, k+"="+env[k])
+		for _, e := range env {
+			cli.Environ = append(cli.Environ, e.Name+"="+e.Value)
 		}
 	}
 	if len(errs) == 0 {
@@ -104,6 +97,17 @@ func (c *Config) ResolveEnv(lookup func(string) (string, bool)) error {
 		errs[i] = c.Withhold(err)
 	}
 	return errs
+}
+
+// present returns the named variables that exist in naya's environment.
+func present(lookup func(string) (string, bool), names ...string) []EnvVar {
+	var env []EnvVar
+	for _, k := range names {
+		if v, ok := lookup(k); ok {
+			env = append(env, EnvVar{Name: k, Value: v})
+		}
+	}
+	return env
 }
 
 // Withhold replaces a startup error whose text shows a managed secret.

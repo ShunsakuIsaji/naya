@@ -39,6 +39,7 @@ var (
 	routeVar     = regexp.MustCompile(`^\{([a-zA-Z_][a-zA-Z0-9_]*)\}$`)
 	placeholder  = regexp.MustCompile(`\{\{([a-zA-Z_][a-zA-Z0-9_]*)\}\}`)
 	controlChars = regexp.MustCompile(`[\x00-\x1f\x7f-\x9f]`)
+	absolutePath = regexp.MustCompile(`^(/|\\\\|[A-Za-z]:[/\\])`)
 )
 
 // Secret is a value read through secret_env.
@@ -121,6 +122,7 @@ type QueryParam struct {
 
 type CLI struct {
 	Command string
+	Script  Script
 	Path    string // absolute path, set by ResolveEnv
 	Args    []Template
 	Ambient bool
@@ -574,10 +576,18 @@ func (d *decoder) cli(n *yaml.Node, path string, input *schema.Schema, used map[
 		return c
 	}
 	if s, ok := d.str(f["command"], path+".command"); ok {
-		if s == "" || strings.Contains(s, "{{") || strings.ContainsRune(s, 0) || strings.Contains(s, "/") && !filepath.IsAbs(s) {
+		// Only what is wrong on every OS is refused here, so that the result
+		// does not depend on the OS. ResolveEnv applies the rules of this one.
+		if s == "" || strings.Contains(s, "{{") || strings.ContainsRune(s, 0) || strings.Contains(s, "/") && !absolutePath.MatchString(s) {
 			d.errorf(f["command"], path+".command", "must be a command name or an absolute path, without placeholders")
 		}
-		c.Command = s
+		c.Command, c.Script = s, scriptOf(s)
+		if c.Script == Batch && strings.ContainsAny(s, batchSpecial) {
+			d.errorf(f["command"], path+".command", "the path of a batch file must not contain any of %s", batchSpecial)
+		}
+		if c.Script == Batch && strings.ContainsAny(s, lineBreaks) {
+			d.errorf(f["command"], path+".command", "the path of a batch file must not contain line breaks")
+		}
 	}
 	switch s, _ := d.str(f["credentials"], path+".credentials"); s {
 	case "ambient":
@@ -587,6 +597,7 @@ func (d *decoder) cli(n *yaml.Node, path string, input *schema.Schema, used map[
 		d.errorf(f["credentials"], path+".credentials", "must be ambient or explicit")
 	}
 	d.args(f["args"], path+".args", c, input, used)
+	d.scriptArgs(f["args"], path+".args", c, input)
 	if e := f["env"]; e != nil {
 		d.env(e, path+".env", c)
 	}
@@ -601,12 +612,13 @@ func (d *decoder) args(n *yaml.Node, path string, c *CLI, input *schema.Schema, 
 	for i, a := range n.Content {
 		p := path + "[" + strconv.Itoa(i) + "]"
 		if a.Kind == yaml.MappingNode {
+			var s string
 			f := d.fields(a, p, "literal")
 			if d.require(a, p, f, "literal") {
-				s, _ := d.str(f["literal"], p+".literal")
+				s, _ = d.str(f["literal"], p+".literal")
 				d.noNUL(a, p, s)
-				c.Args = append(c.Args, Template{{Literal: s}})
 			}
+			c.Args = append(c.Args, Template{{Literal: s}})
 			continue
 		}
 		t := d.template(a, p, input, used)
@@ -617,11 +629,14 @@ func (d *decoder) args(n *yaml.Node, path string, c *CLI, input *schema.Schema, 
 				continue
 			}
 			d.requireWhole(a, p, part.Var, input)
+			s := input.Property(part.Var)
+			if s.HasType("string") {
+				forbidFor(c.Script, s, leading)
+			}
 			if !leading {
 				continue
 			}
 			// A later placeholder also leads if this one can expand to "".
-			s := input.Property(part.Var)
 			leading = s.HasType("string") && s.Validate("") == nil
 			if s.HasType("string") {
 				s.Forbid(`^-`)

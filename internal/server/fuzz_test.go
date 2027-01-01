@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -337,6 +338,9 @@ func fillRoute(o *config.Operation, values map[string]string) string {
 	return b.String()
 }
 
+// systemPath has the real tools, so that commands can be resolved.
+var systemPath = map[bool]string{false: "/usr/bin:/bin", true: os.Getenv("SystemRoot") + `\System32`}[runtime.GOOS == "windows"]
+
 // FuzzConfigAndRequest checks that no configuration and request cause a panic.
 // A mutated configuration must never run a real command or contact a real host:
 // commands are only expanded, and HTTP operations go to a local server.
@@ -387,7 +391,7 @@ operations:
 	}
 	lookup := func(k string) (string, bool) {
 		if k == "PATH" {
-			return "/usr/bin:/bin", true
+			return systemPath, true
 		}
 		return "value-of-variable-" + k, true
 	}

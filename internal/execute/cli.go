@@ -4,24 +4,21 @@ import (
 	"context"
 	"io"
 	"os"
-	"os/exec"
-	"syscall"
 	"time"
-	"unsafe"
 
 	"github.com/ShunsakuIsaji/naya/internal/config"
 )
 
 const (
 	maxStderr = 64 << 10
-	// closeGrace is how long to wait for EOF or reaping after SIGKILL.
+	// closeGrace is how long to wait for EOF or reaping after the kill.
 	closeGrace = 200 * time.Millisecond
 )
 
 func runCLI(ctx context.Context, c *config.CLI, max int, values map[string]string, res *Result) ([]byte, *Error) {
-	argv := []string{c.Path}
-	for _, a := range c.Args {
-		argv = append(argv, a.Expand(values))
+	args := make([]string, len(c.Args))
+	for i, a := range c.Args {
+		args[i] = a.Expand(values)
 	}
 	outR, outW, err := os.Pipe()
 	if err != nil {
@@ -35,29 +32,17 @@ func runCLI(ctx context.Context, c *config.CLI, max int, values map[string]strin
 	}
 	defer errR.Close()
 
-	cmd := &exec.Cmd{
-		Path:   c.Path,
-		Args:   argv,
-		Env:    c.Environ,
-		Dir:    "/",
-		Stdout: outW,
-		Stderr: errW,
-		// A new session is also a new process group, and unlike Setpgid it
-		// detaches the process from the terminal naya was started on.
-		SysProcAttr: &syscall.SysProcAttr{Setsid: true},
-	}
-	err = cmd.Start()
+	p, err := start(c, args, outW, errW)
 	outW.Close()
 	errW.Close()
 	if err != nil {
 		return nil, fail(ExecutionFailed)
 	}
-	pid := cmd.Process.Pid
 
 	stdout, stderr := capture(outR, max), capture(errR, maxStderr)
 	exited := make(chan struct{})
 	go func() {
-		waitExit(pid)
+		p.waitExit()
 		close(exited)
 	}()
 
@@ -75,16 +60,14 @@ func runCLI(ctx context.Context, c *config.CLI, max int, values map[string]strin
 	}
 	finished, complete, over := closed(exited), closed(stdout.done), closed(stdout.over)
 
-	// The leader has not been reaped yet, so its PID, which is also the group
-	// ID, cannot belong to anyone else.
-	syscall.Kill(-pid, syscall.SIGKILL)
+	p.kill()
 	reaped := make(chan struct{})
 	go func() {
-		cmd.Wait()
+		p.reap()
 		close(reaped)
 	}()
 	for _, s := range []*stream{stdout, stderr} {
-		// A descendant that left the group may still hold the pipe.
+		// A process that left the group or job may still hold the pipe.
 		wait(s.done, closeGrace)
 		s.r.Close()
 		<-s.done
@@ -98,10 +81,11 @@ func runCLI(ctx context.Context, c *config.CLI, max int, values map[string]strin
 	case !finished || !closed(reaped):
 		failure = fail(ExecutionFailed)
 	default:
-		if code := cmd.ProcessState.ExitCode(); code >= 0 {
+		code := p.exitCode()
+		if code >= 0 {
 			res.ExitCode = &code
 		}
-		if !cmd.ProcessState.Success() {
+		if code != 0 {
 			failure = fail(ExecutionFailed)
 			if res.ExitCode != nil {
 				failure.Details = map[string]any{"exit_code": *res.ExitCode}
@@ -151,18 +135,5 @@ func wait(c <-chan struct{}, d time.Duration) {
 	select {
 	case <-c:
 	case <-time.After(d):
-	}
-}
-
-// waitExit blocks until the process has exited, without reaping it.
-func waitExit(pid int) {
-	const pPID = 1
-	var info [16]uint64 // siginfo_t is at most 128 bytes
-	for {
-		_, _, e := syscall.Syscall6(syscall.SYS_WAITID, pPID, uintptr(pid),
-			uintptr(unsafe.Pointer(&info)), syscall.WEXITED|syscall.WNOWAIT, 0, 0)
-		if e != syscall.EINTR {
-			return
-		}
 	}
 }

@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -121,6 +120,7 @@ func TestINP04_UnparsableRequestStartsNoExecutor(t *testing.T) {
 // naya that does read has noticed the data before the operation goes on.
 func sendWhileRunning(t *testing.T, p *proc, c net.Conn, data string, want int) {
 	t.Helper()
+	way := newDelivery(t, p, c)
 	c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	n, err := io.WriteString(c, data)
 	if err != nil {
@@ -129,13 +129,11 @@ func sendWhileRunning(t *testing.T, p *proc, c net.Conn, data string, want int) 
 	if n <= want {
 		t.Fatalf("only %d bytes were sent, want more than %d", n, want)
 	}
-	client := c.LocalAddr().(*net.TCPAddr).Port
 	taken := 0
 	for end := time.Now().Add(5 * time.Second); taken <= want && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
-		table := tcpTable(t)
-		there, here := table[[2]int{p.port, client}], table[[2]int{client, p.port}]
-		if there[0] != 0 && here[0] != 0 { // a single read may miss an entry
-			taken = n - there[2] - here[1]
+		way.refresh()
+		if known, _, got := way.state(0, n); known { // a single read may miss an entry
+			taken = got
 		}
 	}
 	t.Logf("naya took %d of %d bytes while the operation runs", taken, n)
@@ -169,7 +167,7 @@ func TestOPS_MuchDataBehindRunningRequestIsDiscarded(t *testing.T) {
 	rest, err := io.ReadAll(io.LimitReader(br, 1<<20))
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Error("the connection is still open after the answer")
-	} else if err != nil && !errors.Is(err, syscall.ECONNRESET) {
+	} else if err != nil && !isReset(err) {
 		t.Error(err)
 	}
 	if len(rest) != 0 {
@@ -219,6 +217,7 @@ func TestOPS_RequestBehindRunningRequestIsServedNext(t *testing.T) {
 // time to read them; a naya that leaves them in the kernel is not at fault.
 func arriveWhileRunning(t *testing.T, p *proc, conns []net.Conn, data []string) {
 	t.Helper()
+	way := newDelivery(t, p, conns...)
 	for i, c := range conns {
 		c.SetWriteDeadline(time.Now().Add(5 * time.Second))
 		if _, err := io.WriteString(c, data[i]); err != nil {
@@ -227,14 +226,12 @@ func arriveWhileRunning(t *testing.T, p *proc, conns []net.Conn, data []string) 
 	}
 	begin := time.Now()
 	for ; ; time.Sleep(5 * time.Millisecond) {
-		table := tcpTable(t)
+		way.refresh()
 		arrived, taken := 0, 0
-		for _, c := range conns {
-			client := c.LocalAddr().(*net.TCPAddr).Port
-			there, here := table[[2]int{p.port, client}], table[[2]int{client, p.port}]
-			if there[0] != 0 && here[0] != 0 && here[1] == 0 {
+		for i := range conns {
+			if known, there, n := way.state(i, len(data[i])); known && there {
 				arrived++
-				if there[2] == 0 {
+				if n == len(data[i]) {
 					taken++
 				}
 			}
@@ -362,7 +359,7 @@ func TestOPS_LimitOfDataBehindRunningRequest(t *testing.T) {
 				rest, err := io.ReadAll(io.LimitReader(brs[i], 1<<20))
 				if errors.Is(err, os.ErrDeadlineExceeded) {
 					t.Fatalf("connection %d is still open after the answer", i)
-				} else if err != nil && !errors.Is(err, syscall.ECONNRESET) {
+				} else if err != nil && !isReset(err) {
 					t.Error(err)
 				}
 				if len(rest) != 0 {
@@ -495,7 +492,7 @@ func TestOPS_DataLeftFromPreviousOperationCounts(t *testing.T) {
 				rest, err := io.ReadAll(io.LimitReader(brs[i], 1<<20))
 				if errors.Is(err, os.ErrDeadlineExceeded) {
 					t.Errorf("connection %d is still open after the second answer", i)
-				} else if err != nil && !errors.Is(err, syscall.ECONNRESET) {
+				} else if err != nil && !isReset(err) {
 					t.Error(err)
 				}
 				if len(rest) != 0 {
@@ -557,7 +554,7 @@ func TestINP04_RefusedExpectWithoutBodyEndsConnection(t *testing.T) {
 					rest, err := io.ReadAll(brs[i])
 					if errors.Is(err, os.ErrDeadlineExceeded) {
 						t.Errorf("connection %d is still open 3 seconds after the answer", i)
-					} else if err != nil && !errors.Is(err, syscall.ECONNRESET) {
+					} else if err != nil && !isReset(err) {
 						t.Error(err)
 					}
 					if len(rest) != 0 {
@@ -568,7 +565,7 @@ func TestINP04_RefusedExpectWithoutBodyEndsConnection(t *testing.T) {
 				held := func() (n int) {
 					table := tcpTable(t)
 					for _, c := range cs {
-						if (unreadConn{server: p.port, client: c.LocalAddr().(*net.TCPAddr).Port}).held(table) {
+						if table.held(p.port, c.LocalAddr().(*net.TCPAddr).Port) {
 							n++
 						}
 					}
@@ -587,7 +584,7 @@ func TestINP04_RefusedExpectWithoutBodyEndsConnection(t *testing.T) {
 				t.Parallel()
 				p, d, _, _ := refuse(t)
 				begin := time.Now()
-				if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+				if err := p.stop(); err != nil {
 					t.Fatal(err)
 				}
 				select {
@@ -637,7 +634,7 @@ func TestOPS_HalfCloseIsNotAnsweredWithSuccess(t *testing.T) {
 				waitFor(t, 5*time.Second, "CANCELED in the log", func() bool { return p.canceled(t, "op") == 1 })
 				c.SetReadDeadline(time.Now().Add(10 * time.Second))
 				b, err := io.ReadAll(c)
-				if err != nil && !errors.Is(err, syscall.ECONNRESET) {
+				if err != nil && !isReset(err) {
 					t.Errorf("the connection did not end: %v", err)
 				}
 				if strings.HasPrefix(string(b), "HTTP/1.1 2") {

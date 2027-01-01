@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,7 +47,7 @@ func (p *proc) sendAndStay(t *testing.T, target, header, data string, together b
 		}
 	}
 	write(first)
-	waitFor(t, 10*time.Second, "the operation is running", running)
+	waitFor(t, max(10*time.Second, startLimit), "the operation is running", running)
 	if data != "" {
 		write(data)
 	}
@@ -80,11 +79,11 @@ func TestCLI12_DisconnectAfterMoreData(t *testing.T) {
 			c := p.sendAndStay(t, "/run", header, moreData(p.addr)[kind], together,
 				func() bool { return len(d.events(t, "grandchild")) == 1 })
 			pgid := d.only(t).Pgid
-			if len(groupMembers(pgid)) < 2 {
+			if len(groupMembers(d, pgid)) < 2 {
 				t.Fatal("process group is not running before the disconnect")
 			}
 			c.Close()
-			wantGroupGone(t, pgid, time.Second)
+			wantGroupGone(t, d, pgid, time.Second)
 			waitFor(t, time.Second, "the slot is free", func() bool { return p.get(t, "/other").status == 200 })
 			waitFor(t, 3*time.Second, "CANCELED in the log", func() bool { return p.canceled(t, "run") == 1 })
 		})
@@ -370,15 +369,6 @@ func newSilentTLS(t *testing.T) *silentTLS {
 	return s
 }
 
-func (p *proc) fds(t *testing.T) int {
-	t.Helper()
-	list, err := os.ReadDir(fmt.Sprintf("/proc/%d/fd", p.cmd.Process.Pid))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return len(list)
-}
-
 // SPEC §11: when the deadline passes or the caller leaves during a TLS
 // handshake, the connection ends with the request.
 func TestHTP10_StalledHandshakeLeavesNoConnection(t *testing.T) {
@@ -395,11 +385,11 @@ func TestHTP10_StalledHandshakeLeavesNoConnection(t *testing.T) {
 		p.startup(t)
 		// One ordinary call first, for whatever is opened once and kept.
 		wantOK(t, p.get(t, "/other"))
-		base := p.fds(t)
+		base := p.openFiles(t)
 		waitFor(t, promptly, "a steady number of files", func() bool {
 			last := base
 			time.Sleep(50 * time.Millisecond)
-			base = p.fds(t)
+			base = p.openFiles(t)
 			return base == last
 		})
 		return p, s, base
@@ -410,10 +400,10 @@ func TestHTP10_StalledHandshakeLeavesNoConnection(t *testing.T) {
 			t.Errorf("round %d: upstream accepted %d connections in total, want %d", round, n, round*parallel)
 		}
 		deadline := time.Now().Add(promptly)
-		for s.open.Load() != 0 || p.fds(t) > base {
+		for s.open.Load() != 0 || p.openFiles(t) > base {
 			if time.Now().After(deadline) {
 				t.Fatalf("round %d: after %v, %d upstream connections are open and naya has %d files, want 0 and %d",
-					round, promptly, s.open.Load(), p.fds(t), base)
+					round, promptly, s.open.Load(), p.openFiles(t), base)
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -429,7 +419,7 @@ func TestHTP10_StalledHandshakeLeavesNoConnection(t *testing.T) {
 			for _, q := range calls {
 				r := q.wait(t)
 				wantError(t, r, 504, "EXECUTION_TIMEOUT")
-				if r.took < time.Second || r.took > 2*time.Second {
+				if r.took < time.Second-clockTick || r.took > 2*time.Second {
 					t.Errorf("answered after %v, want between 1s and 2s", r.took)
 				}
 			}
