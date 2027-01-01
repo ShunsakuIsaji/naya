@@ -585,6 +585,9 @@ func (d *decoder) cli(n *yaml.Node, path string, input *schema.Schema, used map[
 		if c.Script == Batch && strings.ContainsAny(s, batchSpecial) {
 			d.errorf(f["command"], path+".command", "the path of a batch file must not contain any of %s", batchSpecial)
 		}
+		if c.Script == Batch && strings.ContainsAny(s, lineBreaks) {
+			d.errorf(f["command"], path+".command", "the path of a batch file must not contain line breaks")
+		}
 	}
 	switch s, _ := d.str(f["credentials"], path+".credentials"); s {
 	case "ambient":

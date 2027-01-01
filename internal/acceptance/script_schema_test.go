@@ -126,3 +126,125 @@ func TestWIN06_FixedValuesMustFitScripts(t *testing.T) {
 		}
 	}
 }
+
+// validateArgs runs `naya validate` for an operation with these arguments. The
+// configuration is JSON, which is YAML too and keeps every character as it is.
+func validateArgs(t *testing.T, command string, args A, in M) (cfg M, code int, out string) {
+	t.Helper()
+	cfg = config(cliOp("run_script", "/run", command, args, nil, in))
+	code, stdout, stderr := runCLI(t, nil, "validate", "-c", writeConfig(t, mustJSON(cfg)))
+	return cfg, code, stdout + stderr
+}
+
+func wantArgsRefused(t *testing.T, command string, args A, in M) {
+	t.Helper()
+	cfg, code, out := validateArgs(t, command, args, in)
+	if code != 1 {
+		t.Errorf("%s %s: exit code = %d, want 1\n%s", command, mustJSON(args), code, out)
+		return
+	}
+	wantLocated(t, cfg, out, 0, []string{"args"})
+}
+
+func wantArgsValid(t *testing.T, command string, args A, in M) {
+	t.Helper()
+	if _, code, out := validateArgs(t, command, args, in); code != 0 {
+		t.Errorf("%s %s: exit code = %d, want 0\n%s", command, mustJSON(args), code, out)
+	}
+}
+
+// PowerShell takes the argument after one like "-Id:" as the value of Id. If an
+// input can turn an argument into that form, it changes how many arguments the
+// script gets (SPEC §7.3, §7.4, INV-003).
+func TestWIN09_InputCannotTakeTheNextPowerShellArgument(t *testing.T) {
+	t.Parallel()
+	text := func(pattern string, minLength int) M {
+		return M{"type": "string", "pattern": pattern, "minLength": minLength, "maxLength": 64}
+	}
+	enum := func(values ...any) M { return M{"type": "string", "enum": A(values)} }
+	cases := []struct {
+		name, arg string
+		v         M
+		ok        bool
+	}{
+		{"value_any", "-Id:{{v}}", str("^.*$"), false},
+		{"value_letters_or_empty", "-Id:{{v}}", str("^[a-z]*$"), false},
+		{"value_enum_with_empty", "-Id:{{v}}", enum("a", ""), false},
+		{"value_min_length", "-Id:{{v}}", text("^.*$", 1), true},
+		{"value_pattern", "-Id:{{v}}", str("^.+$"), true},
+		{"value_letters", "-Id:{{v}}", str("^[a-z]+$"), true},
+		{"value_enum", "-Id:{{v}}", enum("a", "b"), true},
+		{"value_integer", "-Id:{{v}}", M{"type": "integer", "minimum": 0, "maximum": 9}, true},
+		{"value_then_text", "-Id:{{v}}.txt", str("^.*$"), true},
+		{"name_any", "-{{v}}", str("^.*$"), false},
+		{"name_any_not_empty", "-{{v}}", text("^.*$", 1), false},
+		{"name_colon_in_class", "-{{v}}", str("^[a-z:]+$"), false},
+		{"name_enum_with_colon", "-{{v}}", enum("b", "a:"), false},
+		{"name_end_any", "-Id{{v}}", str("^.*$"), false},
+		{"name_letters", "-{{v}}", str("^[a-z]+$"), true},
+		{"name_enum", "-{{v}}", enum("a", "b"), true},
+		{"no_dash", "Id:{{v}}", str("^.*$"), true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			in := M{"v": c.v}
+			for _, command := range powerShellCommands {
+				// PowerShell reads the other dashes of SPEC §4.3 as "-".
+				for _, dash := range []string{"-", "\u2013", "\u2014", "\u2015"} {
+					args := A{"first", strings.Replace(c.arg, "-", dash, 1), "last"}
+					if c.ok {
+						wantArgsValid(t, command, args, in)
+					} else {
+						wantArgsRefused(t, command, args, in)
+					}
+				}
+			}
+			for _, command := range otherCommands {
+				wantArgsValid(t, command, A{"first", c.arg, "last"}, in)
+			}
+		})
+	}
+	t.Run("two_values", func(t *testing.T) {
+		t.Parallel()
+		args := A{"-Id:{{v}}{{w}}", "last"}
+		wantArgsRefused(t, "tool.ps1", args, M{"v": str("^[a-z]*$"), "w": str("^[a-z]*$")})
+		wantArgsValid(t, "tool.exe", args, M{"v": str("^[a-z]*$"), "w": str("^[a-z]*$")})
+	})
+	// Here no input decides what the next argument belongs to.
+	t.Run("fixed", func(t *testing.T) {
+		t.Parallel()
+		for _, command := range slices.Concat(powerShellCommands, otherCommands) {
+			wantArgsValid(t, command, A{"-Path:", "last"}, M{})
+			wantArgsValid(t, command, A{"-Id", "{{v}}", "last"}, M{"v": str("^.*$")})
+		}
+	})
+}
+
+// cmd.exe ends the command at a line feed and drops a carriage return, so the
+// arguments of SPEC §7.3 would not arrive as they are written.
+func TestWIN09_LineBreaksInFixedArguments(t *testing.T) {
+	t.Parallel()
+	in := M{"v": str("^[a-z]+$")}
+	for name, br := range map[string]string{"lf": "\n", "cr": "\r", "crlf": "\r\n", "tab": "\t"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for _, arg := range []any{"a" + br + "b", br + "a", "a" + br, br, M{"literal": "{{a}}" + br + "b"}, "a" + br + "{{v}}", "{{v}}" + br + "b", "{{v}}" + br} {
+				args, inputs := A{"first", arg, "last"}, M{}
+				if s, ok := arg.(string); ok && strings.Contains(s, "{{v}}") {
+					inputs = in
+				}
+				for _, command := range batchCommands {
+					if name == "tab" {
+						wantArgsValid(t, command, args, inputs)
+					} else {
+						wantArgsRefused(t, command, args, inputs)
+					}
+				}
+				for _, command := range []string{"tool.ps1", "tool.exe", "tool"} {
+					wantArgsValid(t, command, args, inputs)
+				}
+			}
+		})
+	}
+}

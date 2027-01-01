@@ -202,11 +202,52 @@ func TestWIN05_RefusedValuesNeverReachScripts(t *testing.T) {
 	}
 }
 
-// WIN-07: these batch files do not quote their arguments. What a value turns
-// into is up to them (SPEC §7.4), but it must not run anything else.
+// otherProgram is on the PATH of the scripts of WIN-07. No value may run it.
+const otherProgram = "naya-other"
+
+// startWithOther serves a batch file as /run?v= and, as /control, one that runs
+// otherProgram.
+func startWithOther(t *testing.T, body string) (*proc, *dummy) {
+	t.Helper()
+	d := newDummy(t, "tool")
+	placeDummy(t, d.path(otherProgram+".exe"))
+	env := d.scriptEnv(M{"stdout": "{}"})
+	env["PATH"] = M{"value": pathList(d.dir, systemDir())}
+	run := scriptOp("run", newScript(t, d, "run.cmd", body), A{"{{v}}"}, env, anyText())
+	control := scriptOp("control", newScript(t, d, "control.cmd", otherProgram+"\r\n"), A{}, env, nil)
+	for _, op := range []M{run, control} {
+		op["response"] = M{"format": "text", "extract": "{}"}
+	}
+	return start(t, config(run, control), options{debug: true}), d
+}
+
+// wantControl shows that otherProgram would have been found and recorded.
+func wantControl(t *testing.T, p *proc, d *dummy) {
+	t.Helper()
+	wantOK(t, slowGet(t, p, "/control"))
+	if s := d.starts(t); !sameText(s[len(s)-1].Exe, d.path(otherProgram+".exe")) {
+		t.Errorf("the control did not run %s but %s", otherProgram, s[len(s)-1].Exe)
+	}
+}
+
+// WIN-07 covers two groups of batch files.
+//
+//   - TestWIN07_UnquotedArgumentsRunNothingElse: the argument without quotes of
+//     the script (%1, %~1, %*) in plain commands, and %1, which still has the
+//     quotes of naya, in "if" and "for". What a value turns into is up to the
+//     script (SPEC §7.4), but it must not run anything else.
+//   - TestWIN07_QuotedArgumentsRunNothingElse: "%~1", as SPEC §7.4 recommends,
+//     in "if", "for", blocks and "call". The value must also arrive unchanged.
+//
+// Not covered are %~1 without quotes in "if", "for" or a block, and "%1", whose
+// quotes end those of naya. cmd.exe reads the value as syntax there: on Windows
+// Server, "1==1 naya-other" ran the other program in "if %~1==x". WIN-07 asks
+// that no accepted value does so, while SPEC §4.3 accepts these values and §7.4
+// leaves their use to the author of the script. Until that is decided, no test
+// fixes either result.
 func TestWIN07_UnquotedArgumentsRunNothingElse(t *testing.T) {
 	t.Parallel()
-	const other = "naya-other" // a program that is on the PATH of the scripts
+	const other = otherProgram
 	scripts := map[string]string{
 		"as_given":     "\"%DUMMY_EXE%\" %1\r\n",
 		"without":      "\"%DUMMY_EXE%\" %~1\r\n",
@@ -228,23 +269,7 @@ func TestWIN07_UnquotedArgumentsRunNothingElse(t *testing.T) {
 	for name, body := range scripts {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			d := newDummy(t, "tool")
-			placeDummy(t, d.path(other+".exe"))
-			script := newScript(t, d, "unquoted.cmd", body)
-			control := newScript(t, d, "control.cmd", other+"\r\n")
-			var ops []M
-			for id, command := range map[string]string{"run": script, "control": control} {
-				env := d.scriptEnv(M{"stdout": "{}"})
-				env["PATH"] = M{"value": pathList(d.dir, systemDir())}
-				in, args := anyText(), A{"{{v}}"}
-				if id == "control" {
-					in, args = nil, A{}
-				}
-				op := scriptOp(id, command, args, env, in)
-				op["response"] = M{"format": "text", "extract": "{}"}
-				ops = append(ops, op)
-			}
-			p := start(t, config(ops...), options{debug: true})
+			p, d := startWithOther(t, body)
 			for _, v := range values {
 				if !scriptAccepts(".cmd", "head", v) {
 					wantError(t, p.get(t, "/run?v="+pct(v)), 400, "INVALID_INPUT") // it starts with "-"
@@ -264,12 +289,85 @@ func TestWIN07_UnquotedArgumentsRunNothingElse(t *testing.T) {
 			if d.traces(t) < len(values)/2 || len(d.starts(t)) == 0 {
 				t.Errorf("%d values led to %d runs of the script and %d of the program only", len(values), d.traces(t), len(d.starts(t)))
 			}
-			// The other program would have been found and recorded.
-			wantOK(t, slowGet(t, p, "/control"))
-			if s := d.starts(t); !sameText(s[len(s)-1].Exe, d.path(other+".exe")) {
-				t.Errorf("the control did not run %s but %s", other, s[len(s)-1].Exe)
-			}
+			wantControl(t, p, d)
 		})
+	}
+}
+
+func TestWIN07_QuotedArgumentsRunNothingElse(t *testing.T) {
+	t.Parallel()
+	const other = otherProgram
+	const run = "\"%DUMMY_EXE%\" \"%~1\"" // each script does this exactly once
+	scripts := map[string]string{
+		"if":            "if \"%~1\"==\"x\" echo same 1>&2\r\n" + run + "\r\n",
+		"if_else":       "if \"%~1\"==\"x\" (" + run + ") else (" + run + ")\r\n",
+		"if_else_lines": "if \"%~1\"==\"x\" (\r\n" + run + "\r\n) else (\r\n" + run + "\r\n)\r\n",
+		"for":           "for %%i in (\"%~1\") do \"%DUMMY_EXE%\" \"%%~i\"\r\n",
+		"for_lines":     "for %%i in (\"%~1\") do (\r\n\"%DUMMY_EXE%\" \"%%~i\"\r\n)\r\n",
+		"block":         "( " + run + " )\r\n",
+		"block_lines":   "(\r\n" + run + "\r\n)\r\n",
+		"block_skipped": "if 1==2 ( echo \"%~1\" )\r\n" + run + "\r\n",
+		"block_true":    "if 1==1 ( " + run + " )\r\n",
+		"call":          "call " + run + "\r\n",
+		"call_label":    "call :sub \"%~1\"\r\nexit /b\r\n:sub\r\n" + run + "\r\nexit /b\r\n",
+		"call_in_block": "if 1==1 (\r\ncall " + run + "\r\n)\r\n",
+	}
+	values := []string{
+		"x", "1==1 " + other, "1==1 " + other + " ", "not 1==2 " + other, "a neq b " + other, " neq 1 " + other,
+		"==1 (echo no) else " + other, "a) else " + other, ") else " + other, "a) else (" + other, "a) do " + other + " (", ") do " + other + " (",
+		"a) " + other, ") " + other, "a)", ")", "(", "f(x)", "(" + other + ")", other, "a b", "a,b;c=d",
+	}
+	for name, body := range scripts {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p, d := startWithOther(t, body)
+			for _, v := range values {
+				before := len(d.starts(t))
+				r := slowGet(t, p, "/run?v="+pct(v))
+				if r.status != 200 {
+					t.Errorf("%q: answer %d %s, want 200", v, r.status, r.body)
+				}
+				runs := d.starts(t)[before:]
+				for _, s := range runs {
+					if !sameText(s.Exe, d.exe) {
+						t.Fatalf("the value %q ran %q", v, s.Argv)
+					}
+				}
+				if len(runs) != 1 || !slices.Equal(runs[0].Argv[1:], []string{v}) {
+					t.Errorf("%q: the program ran as %+v, want once with the value", v, runs)
+				}
+			}
+			wantControl(t, p, d)
+		})
+	}
+}
+
+// A value joined to the name of a parameter stays one string, and the argument
+// after it stays what it is.
+func TestWIN04_PowerShellJoinedParameter(t *testing.T) {
+	t.Parallel()
+	d := newDummy(t, "tool")
+	var ops []M
+	for kind, declared := range map[string]string{"untyped": "$Id", "string": "[string]$Id"} {
+		script := d.path(kind + ".ps1") // param must come first, so newScript does not fit
+		if err := os.WriteFile(script, []byte("param("+declared+", $Next)\r\n"+
+			"[Console]::Out.Write($Id.GetType().Name + '<' + $Id + '> ' + $Next.GetType().Name + '<' + $Next + '> ' + $args.Count)\r\nexit 0\r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for form, next := range map[string]A{"named": {"-Next", "the next"}, "plain": {"the next"}} {
+			op := scriptOp(kind+"_"+form, script, append(A{"-Id:{{v}}"}, next...), d.scriptEnv(nil), M{"v": str("^.+$")})
+			op["response"] = M{"format": "text", "extract": "{out: .}"}
+			ops = append(ops, op)
+		}
+	}
+	p := start(t, config(ops...), options{debug: true})
+	for _, op := range ops {
+		id := op["id"].(string)
+		for _, v := range []string{"$true", "a b", "a,b"} {
+			t.Run(id+"_"+v, func(t *testing.T) {
+				wantBody(t, slowGet(t, p, "/"+id+"?v="+pct(v)), mustJSON(M{"out": "String<" + v + "> String<the next> 0"}))
+			})
+		}
 	}
 }
 
