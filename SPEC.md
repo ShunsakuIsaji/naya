@@ -1,374 +1,516 @@
 # naya — Technical Specification
 
-Status: Draft v0.1
+Status: Draft v0.2
+
+設計判断の理由は [REVIEW.md](REVIEW.md) を参照。合否の判定は [ACCEPTANCE.md](ACCEPTANCE.md) による。
 
 ## 1. Overview
 
-nayaは、信頼された管理者が定義した操作をHTTP APIとして公開する、ステートレスなツール実行ゲートウェイである。
+nayaは、管理者が定義した操作をHTTP APIとして公開する、ステートレスなツール実行ゲートウェイである。
 
 API利用者は操作と入力値を指定できるが、実行方法そのものを変更することはできない。
+
+### 1.1 MVPの前提
+
+- localhostで、AIエージェントと**同じユーザー**として動かす。
+- AWS CLIなどは、起動ユーザーの既存クレデンシャルを利用できる。その依存は設定に明示する。
+- 読み取り専用の調査を対象とし、公開APIと外部へのHTTPリクエストは `GET` のみとする。
+
+### 1.2 二種類の認証
+
+| 用語 | 方向 | 設定 |
+|---|---|---|
+| **auth** | 利用者 → naya | `server.auth` |
+| **credentials** | naya → 外部APIやCLIの接続先 | 操作ごとの `http.credentials` / `cli.credentials` |
+
+両者は独立している。`server.auth: none` は、利用者がnayaを呼ぶときの認証を省くだけであり、外部への認証には影響しない。
 
 ## 2. Runtime
 
 - Implementation language: Go
 - Distribution: Single binary
 - Configuration: YAML
-- Default bind address: 127.0.0.1
+- Supported OS: Linux（macOSは開発用途。Windowsは対象外）
 - Persistent database: None
 - LLM dependency: None
 
 ## 3. Configuration
 
-設定ファイルには以下の情報を定義する。
-
-- サーバー設定
-- APIのパスとHTTPメソッド
-- 操作の識別子と説明
-- 入力スキーマ
-- 実行方法
-- 実行時の制約
-- レスポンス抽出方法
-- 出力スキーマ
-
 ### 3.1 Example
-
-以下は暫定的な設定例であり、正式な設定スキーマではない。
 
 ```yaml
 version: "1"
 
 server:
   listen: "127.0.0.1:8080"
+  auth: none                    # 利用者 → naya
+  max_concurrency: 8
 
 operations:
   - id: get_device
     description: Retrieve device information
-
     route:
       method: GET
       path: /devices/{device_id}
+    read_only: true
+    timeout: 10s
 
     input:
       type: object
-      required:
-        - device_id
+      required: [device_id]
       additionalProperties: false
       properties:
         device_id:
           type: string
-          pattern: "^[a-zA-Z0-9_-]{1,64}$"
+          pattern: "^[a-zA-Z0-9_-]+$"
+          maxLength: 64
 
-    executor:
-      type: http
+    http:
       method: GET
-      url: "https://api.example.com/devices/{{device_id}}"
-
-      headers:
-        Authorization:
-          secret_env: DEVICE_API_TOKEN
-          prefix: "Bearer "
-
-      timeout: 10s
-      allowed_hosts:
-        - api.example.com
+      base_url: https://api.example.com
+      path: /devices/{{device_id}}
+      credentials:              # naya → 外部API
+        bearer: {secret_env: DEVICE_API_TOKEN}
 
     response:
+      format: json
       extract: ".data | {id, status}"
-      schema:
-        type: object
-        required:
-          - id
-          - status
-        additionalProperties: false
-        properties:
-          id:
-            type: string
-          status:
-            type: string
-```
 
-### 3.2 CLI example
+    output:
+      type: object
+      required: [id, status]
+      additionalProperties: false
+      properties:
+        id: {type: string}
+        status: {type: string}
 
-```yaml
-operations:
   - id: list_device_logs
-    description: List log objects for a device
-
+    description: List log objects for a device (first page only)
     route:
       method: GET
       path: /devices/{device_id}/logs
+    read_only: true
+    timeout: 15s
 
     input:
       type: object
-      required:
-        - device_id
+      required: [device_id]
       additionalProperties: false
       properties:
         device_id:
           type: string
-          pattern: "^[a-zA-Z0-9_-]{1,64}$"
+          pattern: "^[a-zA-Z0-9_-]+$"
+          maxLength: 64
 
-    executor:
-      type: cli
+    cli:
       command: aws
+      credentials: ambient      # 起動ユーザーの既存クレデンシャルに依存する
       args:
+        - --profile
+        - naya-readonly
         - s3api
         - list-objects-v2
+        - --no-paginate
         - --bucket
         - example-device-logs
         - --prefix
         - "devices/{{device_id}}/"
         - --output
         - json
-        - --no-cli-pager
-        - --no-cli-auto-prompt
-
-      inherit_env:
-        - AWS_REGION
-        - AWS_PROFILE
-
-      timeout: 15s
+      env:
+        AWS_REGION: {value: ap-northeast-1}
 
     response:
-      extract: "(.Contents // []) | map({Key, LastModified})"
-      schema:
-        type: array
+      format: json
+      extract: |
+        {items: (if .KeyCount == 0 then []
+                 else (.Contents | map({Key, LastModified})) end),
+         truncated: .IsTruncated}
+
+    output:
+      type: object
+      required: [items, truncated]
+      additionalProperties: false
+      properties:
+        truncated: {type: boolean}
         items:
-          type: object
-          required:
-            - Key
-            - LastModified
-          additionalProperties: false
-          properties:
-            Key:
-              type: string
-            LastModified:
-              type: string
+          type: array
+          items:
+            type: object
+            required: [Key, LastModified]
+            additionalProperties: false
+            properties:
+              Key: {type: string}
+              LastModified: {type: string}
 ```
 
-AWSの認証方法と子プロセスへの認証情報の伝達方法は、利用環境に応じて別途明示的に設定する。
+この例はAWS CLI v2を想定する。v1は `AWS_REGION` を読まないため `AWS_DEFAULT_REGION` を使う。
 
-## 4. Execution lifecycle
+### 3.2 Server
 
-各リクエストは以下の順序で処理する。
+| 項目 | 必須 | 規則 |
+|---|---|---|
+| `listen` | いいえ | 既定値は `127.0.0.1:8080`。`ホスト:ポート` の形で、ホストはIPアドレス、`localhost`、空（全アドレス）のいずれか。ポート0は空きポートを使い、実際のアドレスを起動時ログに示す |
+| `auth` | **はい** | `none` または `{bearer: {secret_env: NAME}}`。`none` はloopbackでの待ち受けに限る |
+| `max_concurrency` | いいえ | 既定値は8。1以上 |
 
-1. リクエストの受信
-2. 認証・認可
-3. 登録済み操作の特定
-4. 入力値の抽出
-5. 入力スキーマによる検証
-6. 実行パラメータの構築
-7. 実行制約の確認
-8. 認証情報の注入
-9. Executorの実行
-10. 実行結果の判定
-11. レスポンスの抽出
-12. 出力スキーマによる検証
-13. HTTPレスポンスの返却
+### 3.3 Operation
 
-検証に失敗したリクエストはExecutorを呼び出してはならない。
+| 項目 | 必須 | 規則 |
+|---|---|---|
+| `id` | はい | `^[a-z][a-z0-9_]{0,63}$`。一意 |
+| `description` | はい | OpenAPIに公開される。空白だけの値は起動エラー |
+| `route` | はい | §5 |
+| `read_only` | はい | `true` のみ。管理者の宣言であり、nayaは真偽を検証しない |
+| `timeout` | はい | 正の期間。上限は5分 |
+| `input` / `output` | はい | §4 |
+| `http` / `cli` | どちらか一方 | §7 |
+| `response` | はい | §8 |
 
-## 5. Executors
+### 3.4 YAMLの扱い
 
-### 5.1 HTTP executor
+未定義の項目、重複キー、複数のYAML文書はエラーとする。未知の `version` は拒否する。
 
-HTTP APIへのリクエストを実行する。
+- アンカー、エイリアス、文字列以外のキーはエラーとする。`"null"` を型名として書くときは引用符で囲む。
+- `operations` は1件以上とする。
+- 文字列の項目に、YAMLが文字列以外と解釈する値（数値、真偽値、日付や日時、`null`、値の省略）を書くと起動エラーとする。`"10"` や `"2024-01-01"` のように引用符で囲む。`enum` と `const` でも、日付と日時は引用符で囲む。
+- 引用符のない値の型と数値の読み方は、YAMLライブラリ `go.yaml.in/yaml/v3` の解釈に従う。範囲を超えるためにライブラリが文字列とみなす数値も、数値として扱う。
+  - `0x1F` は16進、`0o17` と `010`（先頭が0で、8進として読める整数）は8進（`08` は10進の8）、`0b11` は2進の数値、`1_000` は1000と読む。`yes`、`no`、`on`、`off` は文字列とする。
+  - 誤読を避けるため、数値はJSONと同じ10進の表記（`10`、`1.5`、`1e3`）で書くことを推奨する。64ビットを超える整数や倍精度を超える数値は、この表記でだけ桁を保って扱う。それ以外の表記では、64ビットを超える整数は丸められるか、起動エラーになる。
+  - `maxLength`、`max_bytes`、`max_concurrency` のように整数を取る設定項目には、小数点も指数もない整数を書く。`10.0`、`1e3`、`08` は起動エラーとする。
+- 環境変数名（`from_env` と `secret_env` を含む）は `^[a-zA-Z_][a-zA-Z0-9_]*$` に限る。
+- ヘッダー名は英数字と `!` `#` `$` `%` `&` `'` `*` `+` `-` `.` `^` `_` `|` `~` に限り（バッククォートは使えない）、大文字と小文字を区別せずに重複を判定する。`http.query` の名前の文字は制限せず、送信時に符号化する。
 
-設定によって以下を制御する。
+## 4. Schemas
 
-- HTTPメソッド
-- URL
-- ヘッダー
-- クエリパラメータ
-- リクエストボディ
-- 許可された接続先
-- タイムアウト
-- 最大レスポンスサイズ
-- 許容するHTTPステータス
+### 4.1 対応範囲
 
-利用者による接続先ホスト、スキーム、認証ヘッダーの任意変更を許可しない。
+JSON Schema 2020-12の次の部分集合だけに対応する。**これ以外のキーワードは起動エラーとする。**
 
-入力値の展開にはURLの構成要素に応じたエンコードを適用する。
+`type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, `pattern`, `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`, `description`
 
-リダイレクトはデフォルトで無効とする。
+- `type` は必須。null許容は `type: [string, "null"]` で表す。
+- `object` には `additionalProperties` の明示（真偽値）を必須とする。
+- `required` の名前は `properties` に存在しなければならない。
+- `pattern` はGoの正規表現（RE2）で評価する。ECMA-262でも同じ意味になる構文を推奨する。
+- `type` に当てはまらないキーワード（`integer` の `maxLength` など）、`required` の重複、空の `enum`、下限が上限を超える範囲は起動エラーとする。
+- `minimum`、`maximum`、`enum`、`const` の数値にも、§8の数値の範囲を適用し、範囲外は起動エラーとする。引用符のない数値を文字列として扱ってはならない。
+- `enum` と `const` の値がその項目の他の制約を満たすかは、入力の項目だけで検査し、満たさなければ起動エラーとする（§4.3）。出力では検査しない。
 
-DNS解決、プロキシ環境変数、TLS検証などを含めた接続先制御については詳細設計で検討する。
+### 4.2 Input
 
-### 5.2 CLI executor
+- 最上位は `object` で、`additionalProperties: false` とする。最上位に `enum` と `const` は使えない。
+- 項目の型は `string`、`integer`、`boolean` のみ。`integer` は64ビット符号付き整数とし、その範囲を外れる `enum` と `const` の値は起動エラーとする。
+- 項目名は `^[a-zA-Z_][a-zA-Z0-9_]*$` とする。
+- MVPでは**すべての項目を `required` に含める**。任意の入力は扱わない。
+- どこからも参照されない項目は起動エラーとする。参照とは `{{name}}` での使用をいい、`route` のパス変数だけでは参照とみなさない。
+- `string` には `enum` または `maxLength` を必須とする。
+- CLIの引数またはURLパスに使う `string` には、さらに `enum`、または値全体を制約する `pattern` を必須とする。`pattern` は `^` で始まり `$` で終わり、最上位に `|` を含まないこと。
 
-設定された実行ファイルを、引数配列を用いて直接実行する。
+### 4.3 Effective schema
 
-- シェルを暗黙的に起動しない
-- 実行ファイルを利用者が変更できない
-- 引数の追加・削除を利用者が行えない
-- 入力値は検証済みのプレースホルダーにのみ展開する
-- 標準入力は原則として閉じる
-- TTYを割り当てない
-- 環境変数は明示的に許可されたものだけを渡す
-- stdoutとstderrを分離する
-- 出力サイズに上限を設ける
-- タイムアウトを必須とする
-- 非ゼロ終了コードを成功として扱わない
+nayaは、値の展開位置に応じた次の制約を入力スキーマに加え、**実効スキーマ**を作る。
 
-シェルを使用しないことだけでは、CLI固有の引数インジェクションを防止できない。各操作の定義時に引数の意味と制約を確認する必要がある。
+| 展開位置 | 加える制約 |
+|---|---|
+| すべての `string` | NULと制御文字を禁止 |
+| CLI引数の先頭 | `string` は `-` で始まる値を禁止。`integer` は0以上 |
+| URLパス | 空文字、`.`、`..`、`/` を含む値を禁止 |
 
-Linuxでは、タイムアウトやキャンセル時の子プロセス群の終了を考慮する。
+制御文字はU+0000〜U+001FとU+007F〜U+009Fとする。引数の先頭のプレースホルダーが空文字になりうる場合は、直後のプレースホルダーも先頭とみなす。
 
-SSHやAWS CLIなどの対話的な動作は、操作定義側で無効化する。
+- 入力検証とOpenAPI生成は、**同じ実効スキーマ**を使う。
+- 実効スキーマに現れない検査によって入力を拒否してはならない。§5の文字列変換に関する規則だけは例外とし、OpenAPIの説明に記載する。
+- `enum` の値がこの制約に反する場合は起動エラーとする。`const` の値と、この制約を加えた結果として下限が上限を超える範囲も同じとする。
 
-### 5.3 Retry
+## 5. Routes and input mapping
 
-初期実装では自動リトライを行わない。
+公開APIのパスとメソッドは、YAMLの `route` で定義する。
 
-## 6. Input and output contracts
+| 項目 | 規則 |
+|---|---|
+| メソッド | `GET` のみ。登録済みのパスと `/openapi.json` では、`HEAD` を含む他のメソッドは405。未登録のパスはメソッドによらず404 |
+| 固定セグメント | 英数字と `.` `_` `~` `-` のみ。`.` と `..`、空のセグメントは起動エラー（`/` だけのパスと末尾の `/` を含む） |
+| パス変数 | `{name}` はセグメント全体に限り、`input` の項目名と一致すること。同じ変数は1回だけ使える。値の不正なエンコードと不正なUTF-8は400 |
+| 取得元 | パスに `{name}` がある項目はパス、残りはすべてクエリから取得する |
+| `integer` | `0` または `-?[1-9][0-9]*`。64ビットを超える値は400 |
+| `boolean` | `true` または `false` のみ |
+| `string` | 変換しない。空文字は値として扱い、省略と区別する |
+| クエリ | 未定義のキー、重複したキー、不正なエンコード、不正なUTF-8は400。パスから取得する項目は未定義のキーとして扱う。区切りは `&` だけで、`;` は値の一部とする。`+` は空白として復号する（`+` 自体は `%2B`） |
+| リクエストbody | 付いていれば400 |
+| 競合 | 同じパスに一致しうるルートが複数あれば起動エラー（`/devices/{id}` と `/devices/latest` を含む） |
+| 予約パス | `/openapi.json`。クエリかbodyが付いていれば400 |
 
-入出力の検証にはJSON Schemaを採用する方針とする。
+- パスは復号前のセグメントで照合し、値を1回だけ復号する。
+- パスの正規化によるリダイレクトは行わない。一致しなければ404とする。
+- GETの入力はURLに残るため、秘密や個人情報を入力項目にしない。
 
-対応するドラフト、キーワード、ライブラリは詳細設計で確定する。
+## 6. Request lifecycle
 
-### 6.1 Input
+1. 接続元の検査（§10.2）
+2. `server.auth` による認証
+3. 操作の特定
+4. 入力の復号と検証
+5. 並行枠の確保
+6. 値の展開とcredentialsの適用
+7. Executorの実行と成否の判定
+8. 出力の復号と抽出
+9. 出力検証と秘密の照合
+10. レスポンスの返却
 
-パス、クエリ、リクエストボディから定義済みの入力値を取得する。
+手順1〜5のいずれかで失敗したリクエストは、Executorを起動してはならない。
 
-未定義の入力や曖昧な入力の扱いは明示的に規定する。
+## 7. Executors
 
-暗黙的な型変換は原則として行わない。ただし、HTTPクエリやパスの文字列からスキーマ上の型への変換規則は別途定義する。
+Executorは、解決済みの要求を1回だけ実行し、上限付きの出力または分類済みの失敗を返す。検証、抽出、期限の管理は共通処理が担う。
 
-### 6.2 Output
+### 7.1 Placeholders
 
-Executorの生の出力をそのまま利用者に返さない。
+`{{name}}` は入力項目を参照する。
 
-設定された抽出処理を適用した後、出力スキーマによる検証を行う。
+- 使用できる場所は、`cli.args`、`http.path`、`http.query` の値だけとする。それ以外では起動エラーとする。
+- `http.path` ではセグメント全体に限る。
+- 展開は1回だけ行い、結果を再評価しない。
+- `integer` は10進数、`boolean` は `true` / `false` に展開する。
+- `{{` をそのまま渡す引数は `{literal: "{{.Names}}"}` と書く。それ以外の `{{` は起動エラーとする。この禁止は、キー、`description`、`pattern`、`extract`、`env` の値を含む設定全体に及ぶ。
+- `{` の直後にプレースホルダーを続ける形（`{{{name}}}`）は、曖昧なため起動エラーとする。引数にNULは使えない。
 
-JSONの抽出にはjq互換の処理系（gojq等）を候補とする。
+### 7.2 HTTP executor
 
-抽出処理にも計算時間とリソースの制約を設ける。
+| 項目 | 必須 | 規則 |
+|---|---|---|
+| `method` | はい | `GET` のみ |
+| `base_url` | はい | スキームとホスト（とポート）だけの固定値 |
+| `path` | はい | `/` で始まる。固定部分は符号化済みのURLとして書く。`.`、`..`（符号化した形を含む）と途中の空セグメントは起動エラー。末尾の `/` は使える |
+| `query` | いいえ | 名前と文字列の対応。値は展開後にエンコードする |
+| `headers` | いいえ | 固定の文字列のみ。認証情報は書かず `credentials` を使う |
+| `credentials` | **はい** | 下表 |
+| `allow_insecure_http` | いいえ | `true` の場合だけ `http://` を許可する |
 
-空の配列など、契約上有効な空データは正常な結果として扱う。
+| `credentials` | 動作 |
+|---|---|
+| `none` | 認証情報を送らない |
+| `{bearer: {secret_env: NAME}}` | `Authorization: Bearer ...` を送る |
+| `{header: {name: X-API-Key, secret_env: NAME}}` | 指定したヘッダーで送る |
 
-## 7. Secret management
+- 接続先は `base_url` で固定され、入力によって変わらない。
+- 成功とみなすのは2xxだけとする。リダイレクトは追跡せず、3xxも失敗とする。
+- プロキシ環境変数は使用しない。TLS検証は無効化できない。
+- 自動リトライを行わない。HTTPライブラリによる暗黙の再送も防ぐため、HTTP/1.1を使い、接続を再利用しない。
+- 応答の圧縮はgzipだけを展開する。それ以外の `Content-Encoding`（`identity` を除く）と壊れたgzipは `EXTRACTION_FAILED` とする。途中で終わるgzipは切断と区別せず、`UPSTREAM_UNREACHABLE` とする。
+- `headers` では `Authorization`、`Host`、`Content-Length`、`Transfer-Encoding`、`Connection`、`Accept-Encoding`、`Trailer` を指定できない。`Authorization` 以外は `credentials.header.name` にも使えない。`credentials` と同じ名前のヘッダーを `headers` に書くこともできない。
 
-認証情報は環境変数を通じて提供する。
+### 7.3 CLI executor
 
-.envファイルの読み込みは開発時の利便性のために提供してもよい。
+| 項目 | 必須 | 規則 |
+|---|---|---|
+| `command` | はい | コマンド名または絶対パス。起動時に絶対パスへ解決して固定する |
+| `args` | はい | 引数の配列。個数は入力によって変わらない |
+| `credentials` | **はい** | `ambient` または `explicit` |
+| `env` | いいえ | `{value: ...}`、`{from_env: NAME}`、`{secret_env: NAME}` のいずれか |
 
-- 認証情報をYAMLに直接記述しない
-- API利用者に認証情報を公開しない
-- OpenAPI定義に認証情報を含めない
-- ログやエラーレスポンスに認証情報を含めない
-- 子プロセスに不要な認証情報を渡さない
+| `credentials` | 意味 | 動作 |
+|---|---|---|
+| `ambient` | 起動ユーザーの既存クレデンシャルに依存する | nayaの `HOME`、`USER`、`PATH` を渡す。`secret_env` との併用は起動エラー |
+| `explicit` | 設定に書いたものだけを使う | `HOME` を存在しないパスにし、`PATH` の既定値を `/usr/bin:/bin` とする |
 
-.envファイルと実行環境の環境変数の優先順位は詳細設計で確定する。
+- 上記と `env` 以外の環境変数は渡さない。`AWS_ACCESS_KEY_ID` や `SSH_AUTH_SOCK` も、`ambient` であっても自動では渡さない。
+- `env` で `HOME` は指定できない。`PATH` と `USER` は `env` の値で上書きできる。
+- `from_env` の変数が未設定なら起動エラーとする。空文字は設定された値として、そのまま渡す。
+- `ambient` で渡す `HOME`、`USER`、`PATH` のうち、nayaの環境にないものは渡さない。
+- `command` の名前はnayaの `PATH` で解決する。`/` を含む相対パスは起動エラーとする。
+- `ambient` に依存する操作は、`naya validate` と起動時ログに一覧で示す。
+- 起動時ログに、CLI操作ごとの操作IDと、解決した `command` の絶対パスを示す。引数と環境変数の値は示さない。パスに管理対象の秘密の原文が含まれる場合は、パスの代わりに伏せたことを示す。
+- `explicit` は既存環境への意図しない依存を防ぐためのもので、隔離ではない。
+- シェルを暗黙的に起動しない。標準入力は閉じ、TTYを割り当てず、作業ディレクトリは `/` とする。
+- 終了コード0だけを成功とする。
+- 出力の完了は、プロセスの終了ではなく標準出力のEOFで判定する。子孫プロセスが標準出力を保持していれば、EOFか `timeout` まで待つ。
+- 正常終了の後も、同じプロセスグループに残るプロセスを終了させる。
 
-## 8. Error model
+定義時の注意:
 
-エラーは機械的に判別可能なコードを持つ。
+- AWS CLIでは `--profile` を `args` に固定する。`AWS_PROFILE` は、環境に `AWS_ACCESS_KEY_ID` があると優先されない。
+- CLIには `file://` や `@file` のように値を特別に解釈するものがある。`enum` か `pattern` で許可する文字を絞る。
+- `ssh` は引数を連結してリモートのシェルに渡す。リモートコマンドは固定し、可変部分は `enum` にする。`BatchMode=yes` を指定する。
 
-想定するエラー分類：
+## 8. Response processing
 
-- INVALID_INPUT
-- UNAUTHORIZED
-- FORBIDDEN
-- OPERATION_NOT_FOUND
-- EXECUTION_DENIED
-- UPSTREAM_UNREACHABLE
-- UPSTREAM_ERROR
-- EXECUTION_TIMEOUT
-- EXECUTION_FAILED
-- OUTPUT_LIMIT_EXCEEDED
-- EXTRACTION_FAILED
-- INVALID_OUTPUT
-- INTERNAL_ERROR
+| 項目 | 必須 | 規則 |
+|---|---|---|
+| `format` | はい | `json` または `text`。`text` はUTF-8を検証し、1つの文字列として抽出に渡す |
+| `extract` | はい | jq互換式（gojq） |
+| `max_bytes` | いいえ | 既定値は1 MiB、上限は16 MiB |
+| `on_empty_stdout` | いいえ | `cli` のみ。`null` を指定すると、空の標準出力を `null` として抽出に渡す |
 
-エラーには必要最小限の安全な情報のみを含める。
+- JSON文書は1つだけとし、数値は精度を失わずに扱う。
+- 精度の保証は、復号から返却までの受け渡しに適用する。抽出式の中の計算と小数の定数は、gojqの数値規則に従う。整数の加減乗算と比較は正確だが、小数の計算や比較、割り切れない除算、数学関数は倍精度に丸められる。
+- 1000文字を超える数値と、指数の絶対値が400を超える数値は扱わない。抽出しない部分にあっても `EXTRACTION_FAILED` とする。
+- 不正なUTF-8と、10000段を超えるネストも `EXTRACTION_FAILED` とする。
+- JSONのオブジェクトに同じキーが重複する場合は、最後の値を使う。
+- 抽出結果は**ちょうど1個**でなければならない。
+- 抽出式から環境変数、追加の入力、外部モジュールを利用できない。
+- 抽出結果を `output` で検証し、適合した場合だけ返す。生の出力や部分的な結果は返さない。
 
-外部サービスのレスポンス本文やstderrを無条件に返してはならない。
+### 8.1 空データと失敗の区別
 
-エラーコードとHTTPステータスの対応は詳細設計で確定する。
+- 空データは、外部が空であることを**積極的に示した**場合だけ返す。
+- `.items // []` のように欠落を既定値で補う式は、失敗を0件に見せる。欠落が正常だと分かっている場合に限って使う。
+- 一覧を返す操作では、続きがあるかどうかを出力の必須項目にする。
+- 出力の文字列にも `maxLength` か `enum` を付けることを推奨する。第三者が書き込める自由記述の項目は、`description` で外部由来と示す。どちらもnayaは強制しない。
+- 空の標準出力は既定で失敗とする。`aws dynamodb get-item` のように「該当なし」を空で示すCLIでは `on_empty_stdout: null` を使う。
+- HTTPの空の応答本文は、`text` でも常に失敗（`EXTRACTION_FAILED`）とする。
 
-## 9. OpenAPI
+抽出式の意味が正しいことは、nayaには検証できない。
 
-設定ファイルからOpenAPI定義を生成する。
+## 9. Error model
 
-OpenAPIには以下を含める。
+成功は200とし、抽出結果をそのまま返す。失敗を2xxで返してはならない。
 
-- APIのパスとメソッド
-- 操作の識別子と説明
-- 入力パラメータ
-- リクエストスキーマ
-- レスポンススキーマ
-- エラーレスポンス
+```json
+{"error": {"code": "UPSTREAM_ERROR", "message": "...", "request_id": "...", "details": {"upstream_status": 404}}}
+```
 
-Executorの内部設定や認証情報は公開しない。
+| コード | HTTP | 条件 | `details` |
+|---|---|---|---|
+| `INVALID_INPUT` | 400 | 入力の変換・検証の失敗 | `field`（項目名）と `rule`（違反した規則） |
+| `UNAUTHORIZED` | 401 | `server.auth: bearer` での認証失敗 | |
+| `FORBIDDEN` | 403 | 接続元の検査による拒否 | |
+| `OPERATION_NOT_FOUND` | 404 | 一致するルートがない | |
+| `METHOD_NOT_ALLOWED` | 405 | 登録済みのパスへのGET以外の要求 | |
+| `INTERNAL_ERROR` | 500 | naya内部の失敗、終了処理による実行の中断 | |
+| `UPSTREAM_UNREACHABLE` | 502 | DNS、接続、TLSの失敗、応答の前または途中での切断、HTTPとして解釈できない応答 | |
+| `UPSTREAM_ERROR` | 502 | 外部APIが2xx以外を返した | `upstream_status` |
+| `EXECUTION_FAILED` | 502 | プロセスの起動失敗、非ゼロ終了 | `exit_code`（あれば） |
+| `OUTPUT_LIMIT_EXCEEDED` | 502 | `max_bytes` の超過 | |
+| `EXTRACTION_FAILED` | 502 | 復号・抽出の失敗、結果が1個でない、出力が空 | |
+| `INVALID_OUTPUT` | 502 | 出力スキーマ違反、秘密の検出 | |
+| `OVERLOADED` | 503 | 並行数の上限 | |
+| `EXECUTION_TIMEOUT` | 504 | `timeout` の超過 | |
 
-OpenAPIは実際のAPI契約と同一の設定を起点として生成する。
+- `message` は固定の文言とする。入力値、外部の応答、stderr、ライブラリのエラー文を含めない。
+- HTTPとして解析できない要求（パスの `%zz` のような、`%` の後に16進2桁が続かない符号化を含む）、ヘッダーの上限超過、`100-continue` 以外の `Expect` は、この形式、認証、ログの対象外とし、4xxまたは5xxを返す。いずれもExecutorを起動しない。
+- `rule` は、違反したスキーマのキーワードか、`type`（型への変換の失敗）、`encoding`（不正なエンコード）、`duplicate`（重複したキー）、`additionalProperties`（未定義のキー）、`body`（bodyの付加）のいずれかとする。§4.3で加えた禁止規則は `not` とする。
+- 未定義のキーの名前は利用者のデータなので返さず、`field` を省く。特定の項目によらない違反でも省く。
+- 401には `WWW-Authenticate: Bearer`、405には `Allow: GET` を付ける。
+- 期限切れ、切断、終了処理による中断は、それに伴う他の失敗より優先して報告する。
 
-## 10. Startup validation
+## 10. Security boundaries
 
-以下の不正な設定は起動時に検出する。
+### 10.1 脅威モデル
 
-- 不正なYAML
-- 未対応の設定バージョン
-- 未定義の設定項目
-- 重複する操作ID
-- 重複・競合するルート
-- 不正な入出力スキーマ
-- 未対応のExecutor
+nayaは、同じユーザーで動くエージェントに対する**ガードレール**であり、隔離の境界ではない。
+
+| 保証すること | 保証しないこと |
+|---|---|
+| naya経由で実行できる操作の限定 | エージェントがCLIや外部APIを直接使うことの防止 |
+| 管理対象の秘密を応答、ログ、OpenAPIに載せないこと | エージェントが `~/.aws` や環境変数を自分で読むことの防止 |
+| 入出力の形と、失敗の明確な区別 | 設定ファイルの改ざん防止 |
+
+| 主体・入力 | 扱い |
+|---|---|
+| 設定ファイル、起動環境 | 信頼する |
+| APIの入力値 | 信頼しない |
+| ブラウザ上の第三者サイト | 信頼しない（§10.2） |
+| 同じマシンの他のユーザー | `server.auth: none` では操作を呼び出せる。共用マシンでは `bearer` を使う |
+| 外部の応答の内容 | 信頼しない。スキーマを満たしても、内容が安全とは限らず、エージェントへの指示が含まれうる |
+
+分離が必要な場合は、nayaを別のユーザーかコンテナで動かす。操作の実際の権限は、IAMなど外部側の認可で最小限に絞る。
+
+### 10.2 接続元の検査
+
+`server.auth` の値によらず、次を適用する。
+
+- `Origin` ヘッダーを持つ要求と、`Sec-Fetch-Site` が `none` 以外の要求を拒否する。
+- loopbackで待ち受ける場合、`Host` が `127.0.0.1`、`localhost`、`[::1]` のいずれかと待ち受けポートの組でなければ拒否する。待ち受けポートが80の場合だけ、ポートの省略を許可する。
+- CORSヘッダーを返さない。
+
+`bearer` ではトークンを定数時間で比較し、操作の特定より先に判定する。操作単位の認可は行わない。権限を分ける場合は、設定の異なるnayaを複数起動する。
+
+### 10.3 Secrets
+
+**管理対象の秘密**は、`secret_env` で読み込んだ値とする。`ambient` でCLIが自分で取得する認証情報は、nayaが値を知らないため対象外である。
+
+- 認証情報を設定ファイルに直接書かない。
+- 管理対象の秘密は、**原文のまま**では応答、エラー、OpenAPI、ログに現れてはならない。
+- 応答に含まれる文字列に原文が見つかれば、伏字にせず `INVALID_OUTPUT` とする。
+- 未設定、空、8バイト未満の秘密と、16バイト未満の `server.auth` トークンは起動エラーとする。長さは前後の空白を除いて数える。8バイト未満の値は、起動エラーになるだけで照合の対象にしない。HTTPヘッダーで送る秘密は、制御文字や前後の空白を含む場合も起動エラーとする。
+- 前後に空白がある秘密は、空白を除いた値も原文とみなして照合する。
+- 生成したOpenAPIに秘密の原文が含まれる場合は起動エラーとする。
+- `args`、`headers`、`{value: ...}` に秘密を書かない。`secret_env` はこれらの場所では使えない。
+
+Base64化や分割など、変形された秘密は検出できない。
+
+## 11. Resource limits
+
+| 対象 | 規則 |
+|---|---|
+| 期限 | `timeout` は、リクエスト受信後から応答の生成までの全体に適用する |
+| 並行数 | 上限を超えた要求は待たせず `OVERLOADED` とする |
+| 応答の書き込み | 10秒以内。読まない利用者の接続は打ち切る。処理の結果を記録した後なので、ログには成功と残ることがある |
+| stdout・外部の応答 | `max_bytes` を超えたらExecutorを止める。HTTPは展開後の大きさで数える |
+| stderr | 先頭64 KiBだけを保持し、残りは読み捨てる |
+| リクエスト | ヘッダーの読み取りは5秒以内。URLとヘッダーの合計は約32 KiBまで |
+
+- 実行中に同じ接続で届いた後続のデータは、前の実行から残る未処理の分と合わせて32 KiBまで保持する（HTTPライブラリが先に読み取った分は数えない）。超えた場合は破棄し、応答後に接続を閉じる。
+- CLIは専用のプロセスグループで起動する。期限切れ、利用者の切断、上限超過ではグループへSIGKILLを送り、孫プロセスがパイプを保持していても1秒以内に待機を打ち切る。
+- 並行枠は、応答の最後の部分を書き込むまで保持する。応答を読まない利用者は、書き込みの期限まで枠を占有しうる。
+- 抽出式の単独の計算には、途中で止められないものがある。その場合も期限に504を返すが、計算が終わるまで並行枠を保持する。
+- SIGTERMとSIGINTで新規の受付を止め、10秒の猶予後に残りの実行を終了する。終了させた要求には `INTERNAL_ERROR` を返す。
+
+次は保証しない: 自分でグループを離れたプロセスの終了、SSH先で動き続けるコマンドの終了、naya自身が強制終了された場合の後始末、抽出処理のメモリ使用量の厳密な制限、数百万段のネストを作る抽出式によるnaya自身の異常終了。
+
+## 12. OpenAPI
+
+設定ファイルから**OpenAPI 3.1**の定義を生成し、`GET /openapi.json` で公開する。このパスにも§10.2の検査と `server.auth` を適用する。
+
+- 公開するもの: パス、メソッド、操作IDと説明、実効入力スキーマ、出力スキーマ、エラー応答、`server.auth` の方式。
+- 公開しないもの: Executorの設定、`credentials`、環境変数の名前と値。
+- 各操作には、全操作に共通のエラー応答をHTTPステータス単位で載せる。説明には、そのステータスに対応する§9のコードをすべて示す。登録済みのパスへのGETでは起こらない404と405は載せず、401は `bearer` の場合だけ載せる。
+
+## 13. Startup validation
+
+設定全体を検査し、エラーが1つでもあれば待ち受けを開始しない。本書で「起動エラー」とした条件に加えて、次を検出する。
+
+- 不正なYAML、未定義の項目、未対応のバージョン
+- 重複する操作ID、競合するルート
+- 未対応または不正なスキーマ
 - 未定義のプレースホルダー
-- 必須の認証情報の欠落
-- 不正な抽出式
-- 必須の実行制約の欠落
+- コンパイルできない抽出式
+- 必須項目の欠落（`server.auth`、`credentials`、`read_only`、`timeout` を含む）
+- 必要な環境変数の欠落、解決できない `command`
 
-設定が不正な場合、部分的な状態でサービスを起動しない。
+エラーには設定内の位置を示し、秘密の値は表示しない。OpenAPIへの秘密の混入のように位置を特定できないエラーでは、原因だけを示す。エラーの文に管理対象の秘密の原文が含まれる場合は、その文を伏せたことだけを示す。ただし、環境変数を読み込む前に見つかる設定の構造の誤りでは照合を行わず、設定に書かれた文字列をそのまま示すことがある。設定ファイルに秘密を書かない。
 
-## 11. Security boundaries
+## 14. Observability
 
-nayaの設定ファイルと起動環境は信頼された管理者によって管理される。
+ログはJSON Linesでstderrに出力する。リクエストごとに、Request ID、操作ID、実行時間、成否、エラーコード、終了コードまたは外部のステータス、出力バイト数を記録する。
 
-API利用者は信頼されない入力元として扱う。
+- Request IDはnayaが生成し、`X-Request-Id` ヘッダーでも返す。
+- 入力値、実行引数、外部の応答、stderrは記録しない。
+- `--debug` を指定した場合だけ、失敗したCLIのstderrの先頭を記録する。管理対象の秘密を含む場合は記録しない。`ambient` の認証情報は検出できない。
+- 利用者の切断による中断は、エラーコード `CANCELED` としてログにのみ記録する。
+- nayaの内部で異常（panic）が起きた場合は、Request IDとコード上の位置だけを記録し、異常の内容は記録しない。応答を返した後に起きた場合も同じとする。
+- HTTPの処理で起きた接続単位の問題は、内容を含めず固定の文言で記録する。
 
-nayaは外部プロセスの完全なサンドボックスではない。
-
-CLIや外部APIの権限は、OS、IAM、外部サービス側の認可機構によっても制限する。
-
-ローカルホストでの待ち受けは認証・認可の代替ではない。
-
-初期実装では読み取り専用の運用調査を主なユースケースとする。
-
-## 12. Observability
-
-構造化ログによって以下を記録する。
-
-- Request ID
-- Operation ID
-- 実行時間
-- 成功・失敗
-- エラーコード
-
-入力値、実行引数、外部レスポンスの全文はデフォルトで記録しない。
-
-## 13. CLI interface
+## 15. CLI interface
 
 ```bash
-naya validate -c naya.yaml
-naya serve -c naya.yaml
-naya serve -c naya.yaml --env-file .env
+naya validate -c naya.yaml              # 設定の構造だけを検査する
+naya validate -c naya.yaml --check-env  # 環境変数とcommandの解決も検査する
+naya openapi -c naya.yaml               # OpenAPIを標準出力に出す
+naya serve -c naya.yaml [--debug]       # 全検査の後に起動する
 ```
 
-## 14. Open design questions
+`openapi` と `--check-env` なしの `validate` は、秘密がない環境でも動作する。終了コードは、成功が0、設定や環境の誤りが1、使い方の誤りが2とする。
 
-実装開始前に以下をレビューする。
+## 16. Deferred
 
-- YAMLスキーマの最小構成
-- プレースホルダー展開の安全性
-- JSON Schemaの対応範囲
-- HTTP入力と型変換の規則
-- jq互換処理のリソース制御
-- CLIの引数インジェクション対策
-- 子プロセスのライフサイクル管理
-- 認証・認可の最小実装
-- HTTP接続先制御の実効性
-- 認証情報の漏洩防止
-- 同時実行数とリソース制限
-- OpenAPIと実際の契約の整合性
-- MVPに含める機能の範囲
+- POST、リクエストbody、書き込み操作
+- 任意の入力項目、配列・オブジェクトの入力
+- 保存済みの出力で抽出と契約を検査する `naya test`
+- MCPアダプター
+- 複数トークン、操作単位の認可、Unixドメインソケット
+- 成功とみなす終了コードやHTTPステータスの指定
+- `.env` の読み込み、プロキシ
+
+自動リトライ、汎用ページング、応答のキャッシュ、プラグイン機構、設定のホットリロードは導入しない。
