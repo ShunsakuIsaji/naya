@@ -52,7 +52,9 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
-          mkdir dist
+          # Outside the checkout, or the binaries would be marked as modified.
+          out=$RUNNER_TEMP/release
+          mkdir -p "$out/dist"
           # The licenses of everything that is linked into the binaries.
           {
             echo "== Go"
@@ -65,26 +67,26 @@ jobs:
               cat "$dir"/LICENSE*
               if [ -f "$dir/NOTICE" ]; then cat "$dir/NOTICE"; fi
             done
-          } > THIRD_PARTY_LICENSES.txt
+          } > "$out/THIRD_PARTY_LICENSES.txt"
           for target in darwin/arm64 darwin/amd64 windows/amd64; do
             os=${target%/*} arch=${target#*/}
             name=naya_${VERSION}_${os/darwin/macos}_$arch
-            mkdir "$name"
-            GOOS=$os GOARCH=$arch go build -trimpath -o "$name/" ./cmd/naya
-            cp README.md SPEC.md examples/naya.yaml THIRD_PARTY_LICENSES.txt "$name/"
+            mkdir "$out/$name"
+            GOOS=$os GOARCH=$arch go build -trimpath -o "$out/$name/" ./cmd/naya
+            cp README.md SPEC.md examples/naya.yaml "$out/THIRD_PARTY_LICENSES.txt" "$out/$name/"
             if [ "$os" = windows ]; then
-              zip -qr "dist/$name.zip" "$name"
+              (cd "$out" && zip -qr "dist/$name.zip" "$name")
             else
-              tar -czf "dist/$name.tar.gz" "$name"
+              tar -C "$out" -czf "$out/dist/$name.tar.gz" "$name"
             fi
           done
-          cd dist
+          cd "$out/dist"
           sha256sum naya_* > SHA256SUMS
           cat SHA256SUMS
       - uses: actions/upload-artifact@v6
         with:
           name: dist
-          path: dist
+          path: ${{ runner.temp }}/release/dist
           if-no-files-found: error
 
   # Runs the first example of the README with the packaged binaries.
@@ -115,10 +117,10 @@ jobs:
           FILE: ${{ matrix.file }}
         run: |
           package=naya_${VERSION}_$FILE
-          if [[ "$package" = *.zip ]]; then unzip -q "$package"; else tar -xzf "$package"; fi
+          if [[ "$package" = *.zip ]]; then 7z x "$package" > /dev/null; else tar -xzf "$package"; fi
           cd "naya_${VERSION}_${FILE%%.*}"
           awk '/^<!-- file: hello.yaml -->/ {on=1; next} on && /^```yaml/ {copy=1; next} copy && /^```/ {exit} copy' README.md > hello.yaml
-          go version -m ./naya* | grep -E 'GOOS|GOARCH|vcs'
+          if [ -f naya.exe ]; then go version -m naya.exe; else go version -m naya; fi
           ./naya validate -c hello.yaml --check-env
           ./naya serve -c hello.yaml &
           trap 'kill $!' EXIT
