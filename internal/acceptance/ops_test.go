@@ -4,7 +4,6 @@ import (
 	"net/http"
 	"os"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -83,13 +82,13 @@ func wantExitZero(t *testing.T, p *proc) {
 
 func TestOPS02_IdleShutdownExitsWithZero(t *testing.T) {
 	t.Parallel()
-	for name, sig := range map[string]syscall.Signal{"SIGTERM": syscall.SIGTERM, "SIGINT": syscall.SIGINT} {
+	for name, stop := range stopSignals {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			p := start(t, baseHTTP(), options{})
 			// An answered request shows that serve has finished starting.
 			wantError(t, p.get(t, "/none"), 404, "OPERATION_NOT_FOUND")
-			if err := p.cmd.Process.Signal(sig); err != nil {
+			if err := stop(p); err != nil {
 				t.Fatal(err)
 			}
 			waitExit(t, p, 5*time.Second)
@@ -100,7 +99,7 @@ func TestOPS02_IdleShutdownExitsWithZero(t *testing.T) {
 
 func TestOPS02_GracefulShutdown(t *testing.T) {
 	t.Parallel()
-	for name, sig := range map[string]syscall.Signal{"SIGTERM": syscall.SIGTERM, "SIGINT": syscall.SIGINT} {
+	for name, stop := range stopSignals {
 		t.Run(name+"_completes_running_request", func(t *testing.T) {
 			t.Parallel()
 			d := newDummy(t, "tool")
@@ -110,11 +109,11 @@ func TestOPS02_GracefulShutdown(t *testing.T) {
 			p := start(t, config(op), options{})
 			q := p.async(request{target: "/run"})
 			d.waitStarts(t, 1)
-			if err := p.cmd.Process.Signal(sig); err != nil {
+			if err := stop(p); err != nil {
 				t.Fatal(err)
 			}
 			waitFor(t, 3*time.Second, "new connections are refused", func() bool { return !p.accepts() })
-			if !p.running() || len(groupMembers(d.only(t).Pgid)) == 0 {
+			if !p.running() || len(groupMembers(d, d.only(t).Pgid)) == 0 {
 				t.Fatal("the running request was not given a grace period")
 			}
 			if err := os.WriteFile(gate, nil, 0o600); err != nil {
@@ -123,11 +122,11 @@ func TestOPS02_GracefulShutdown(t *testing.T) {
 			wantBody(t, q.wait(t), `{"ok":true}`)
 			waitExit(t, p, 5*time.Second)
 			wantExitZero(t, p)
-			wantGroupGone(t, d.only(t).Pgid, time.Second)
+			wantGroupGone(t, d, d.only(t).Pgid, time.Second)
 		})
 	}
 	// The same for HTTP operations, before and in the middle of the answer.
-	for name, sig := range map[string]syscall.Signal{"SIGTERM": syscall.SIGTERM, "SIGINT": syscall.SIGINT} {
+	for name, stop := range stopSignals {
 		t.Run(name+"_completes_running_http_requests", func(t *testing.T) {
 			t.Parallel()
 			release := make(chan struct{})
@@ -162,7 +161,7 @@ func TestOPS02_GracefulShutdown(t *testing.T) {
 				running = append(running, p.async(request{target: "/" + id}))
 			}
 			waitFor(t, 5*time.Second, "the upstream was called", func() bool { return u.count() == len(ids) })
-			if err := p.cmd.Process.Signal(sig); err != nil {
+			if err := stop(p); err != nil {
 				t.Fatal(err)
 			}
 			waitFor(t, 3*time.Second, "new connections are refused", func() bool { return !p.accepts() })
@@ -196,9 +195,9 @@ func TestOPS02_GracefulShutdown(t *testing.T) {
 			p.async(request{target: "/run", timeout: 30 * time.Second}), p.async(request{target: "/get", timeout: 30 * time.Second}),
 		}
 		waitFor(t, 5*time.Second, "the upstream was called", func() bool { return u.count() == 1 })
-		waitFor(t, 5*time.Second, "grandchild is running", func() bool { return len(d.events(t, "grandchild")) == 1 })
+		waitFor(t, startLimit, "grandchild is running", func() bool { return len(d.events(t, "grandchild")) == 1 })
 		begin := time.Now()
-		if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		if err := p.stop(); err != nil {
 			t.Fatal(err)
 		}
 		waitExit(t, p, 15*time.Second)
@@ -209,6 +208,6 @@ func TestOPS02_GracefulShutdown(t *testing.T) {
 		for _, q := range stopped {
 			wantError(t, q.wait(t), 500, "INTERNAL_ERROR")
 		}
-		wantGroupGone(t, d.only(t).Pgid, time.Second)
+		wantGroupGone(t, d, d.only(t).Pgid, time.Second)
 	})
 }

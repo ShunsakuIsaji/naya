@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -346,18 +348,35 @@ func TestNumberNotations(t *testing.T) {
 	}
 }
 
+// noPath returns an absolute path, as the system defines it, to nothing.
+func noPath(elem ...string) string {
+	root := "/"
+	if runtime.GOOS == "windows" {
+		root = `C:\`
+	}
+	return filepath.Join(append([]string{root, "none"}, elem...)...)
+}
+
+// quote writes a YAML text in which only the quote itself is special.
+func quote(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+
+// showsPath accepts the path as it is or quoted like a Go text.
+func showsPath(err error, path string) bool {
+	return strings.Contains(err.Error(), path) || strings.Contains(err.Error(), strings.Trim(strconv.Quote(path), `"`))
+}
+
 // TestErrorsDoNotShowSecrets is SPEC §10.3 and §13: a configuration that
 // repeats a secret is refused without showing it.
 func TestErrorsDoNotShowSecrets(t *testing.T) {
 	const secret = "supersecret-1"
 	const base = `env: {A: {value: "1"}}`
 	for name, c := range map[string]struct{ env, command, value string }{
-		"path":              {"env: {A: {secret_env: KEY}}", "/none/" + secret + "/tool", secret},
+		"path":              {"env: {A: {secret_env: KEY}}", noPath(secret, "tool"), secret},
 		"name":              {"env: {A: {secret_env: KEY}}", secret, secret},
-		"surrounding space": {"env: {A: {secret_env: KEY}}", "/none/" + secret + "/tool", secret + "\n"},
+		"surrounding space": {"env: {A: {secret_env: KEY}}", noPath(secret, "tool"), secret + "\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			text := strings.Replace(strings.Replace(cliText, base, c.env, 1), "command: tool", "command: "+c.command, 1)
+			text := strings.Replace(strings.Replace(cliText, base, c.env, 1), "command: tool", "command: "+quote(c.command), 1)
 			cfg, err := parseText(text)
 			if err != nil {
 				t.Fatal(err)
@@ -374,7 +393,7 @@ func TestErrorsDoNotShowSecrets(t *testing.T) {
 	// SPEC §10.3: 8 bytes is the shortest value that is searched for.
 	t.Run("shortest secret", func(t *testing.T) {
 		const secret = "secret-8"
-		cfg, err := parseText(strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: /none/"+secret, 1))
+		cfg, err := parseText(strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: "+quote(noPath(secret)), 1))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -388,7 +407,7 @@ func TestErrorsDoNotShowSecrets(t *testing.T) {
 	})
 	t.Run("too short for a token", func(t *testing.T) {
 		text := strings.Replace(cliText, "auth: none", "auth: {bearer: {secret_env: KEY}}", 1)
-		cfg, err := parseText(strings.Replace(text, "command: tool", "command: /none/"+secret, 1))
+		cfg, err := parseText(strings.Replace(text, "command: tool", "command: "+quote(noPath(secret)), 1))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -399,7 +418,7 @@ func TestErrorsDoNotShowSecrets(t *testing.T) {
 	})
 	t.Run("quoted in the message", func(t *testing.T) {
 		text := strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1)
-		cfg, err := parseText(strings.Replace(text, "command: tool", `command: '/none/super"sec\ret-1'`, 1))
+		cfg, err := parseText(strings.Replace(text, "command: tool", "command: "+quote(noPath(`super"sec\ret-1`)), 1))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -409,7 +428,7 @@ func TestErrorsDoNotShowSecrets(t *testing.T) {
 		}
 	})
 	t.Run("several errors", func(t *testing.T) {
-		text := strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: /none/"+secret, 1)
+		text := strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: "+quote(noPath(secret)), 1)
 		op := text[strings.Index(text, "  - id: op"):]
 		for _, id := range []string{"second", "third"} {
 			text += strings.NewReplacer("id: op", "id: "+id, `"/op"`, `"/`+id+`"`).Replace(op)
@@ -432,19 +451,19 @@ func TestErrorsDoNotShowSecrets(t *testing.T) {
 	// SPEC §10.3: values below 8 bytes are refused but not searched for, or
 	// a single letter would hide every error.
 	t.Run("very short secret", func(t *testing.T) {
-		cfg, err := parseText(strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: /none/tool", 1))
+		cfg, err := parseText(strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: "+quote(noPath("tool")), 1))
 		if err != nil {
 			t.Fatal(err)
 		}
 		err = cfg.ResolveEnv(func(k string) (string, bool) { return "o", k == "KEY" })
-		if err == nil || !strings.Contains(err.Error(), "/none/tool") || !strings.Contains(err.Error(), "KEY") {
+		if err == nil || !showsPath(err, noPath("tool")) || !strings.Contains(err.Error(), "KEY") {
 			t.Errorf("want readable errors: %v", err)
 		}
 	})
 	t.Run("unsendable header secret", func(t *testing.T) {
 		text := strings.Replace(webText, "credentials: none", "credentials: {bearer: {secret_env: KEY}}", 1)
 		second := cliText[strings.Index(cliText, "  - id: op"):]
-		second = strings.NewReplacer("id: op", "id: other", "/op", "/other", "command: tool", "command: /none/"+secret).Replace(second)
+		second = strings.NewReplacer("id: op", "id: other", "/op", "/other", "command: tool", "command: "+quote(noPath(secret))).Replace(second)
 		cfg, err := parseText(text + second)
 		if err != nil {
 			t.Fatal(err)
@@ -455,12 +474,12 @@ func TestErrorsDoNotShowSecrets(t *testing.T) {
 		}
 	})
 	t.Run("other errors stay readable", func(t *testing.T) {
-		cfg, err := parseText(strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: /none/tool", 1))
+		cfg, err := parseText(strings.Replace(strings.Replace(cliText, base, "env: {A: {secret_env: KEY}}", 1), "command: tool", "command: "+quote(noPath("tool")), 1))
 		if err != nil {
 			t.Fatal(err)
 		}
 		err = cfg.ResolveEnv(func(k string) (string, bool) { return secret, k == "KEY" })
-		if err == nil || !strings.Contains(err.Error(), "/none/tool") {
+		if err == nil || !showsPath(err, noPath("tool")) {
 			t.Errorf("the error does not name the command: %v", err)
 		}
 	})

@@ -2,7 +2,6 @@ package acceptance
 
 import (
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -110,7 +109,7 @@ func TestOPS02_IdleConnectionsDoNotDelayTheEnd(t *testing.T) {
 	if _, err := begun.Write([]byte("GET /open")); err != nil {
 		t.Fatal(err)
 	}
-	if err := p.cmd.Process.Signal(syscall.SIGTERM); err != nil {
+	if err := p.stop(); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, 3*time.Second, "new connections are refused", func() bool { return !p.accepts() })

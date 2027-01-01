@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"compress/gzip"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -31,13 +32,13 @@ func TestCLI11_StubbornProcessesAreKilled(t *testing.T) {
 	}
 	t.Run("deadline", func(t *testing.T) {
 		t.Parallel()
-		p, d := world(t, "1s", M{"hang": true})
+		p, d := world(t, cliTimeout.String(), M{"hang": true})
 		r := p.get(t, "/run")
 		wantError(t, r, 504, "EXECUTION_TIMEOUT")
-		if r.took > 2*time.Second {
-			t.Errorf("answered after %v, want at most 2s", r.took)
+		if r.took > cliTimeout+time.Second {
+			t.Errorf("answered after %v, want at most %v", r.took, cliTimeout+time.Second)
 		}
-		wantGroupGone(t, d.only(t).Pgid, time.Second)
+		wantGroupGone(t, d, d.only(t).Pgid, time.Second)
 	})
 	t.Run("output_limit", func(t *testing.T) {
 		t.Parallel()
@@ -47,73 +48,14 @@ func TestCLI11_StubbornProcessesAreKilled(t *testing.T) {
 		if r.took > 5*time.Second {
 			t.Errorf("answered after %v; the process was not stopped", r.took)
 		}
-		wantGroupGone(t, d.only(t).Pgid, time.Second)
+		wantGroupGone(t, d, d.only(t).Pgid, time.Second)
 	})
 	t.Run("disconnect", func(t *testing.T) {
 		t.Parallel()
 		p, d := world(t, "60s", M{"hang": true})
 		c := p.sendAndStay(t, "/run", "", "", true, func() bool { return len(d.events(t, "grandchild")) == 1 })
 		c.Close()
-		wantGroupGone(t, d.only(t).Pgid, time.Second)
-	})
-}
-
-// SPEC §11: a descendant that has left the group may live on, but naya stops
-// waiting for its stdout within a second. newDummy ends what is left.
-func TestCLI11_EscapedDescendantDoesNotHoldTheRequest(t *testing.T) {
-	t.Parallel()
-	world := func(t *testing.T, timeout string, b M) (*proc, *dummy) {
-		d := newDummy(t, "tool")
-		b["escaped"] = true
-		op := cliOp("run", "/run", d.exe, A{}, d.env(b), nil)
-		op["timeout"], op["response"].(M)["max_bytes"] = timeout, 1000
-		cfg := config(op, httpOp("other", "/other", newUpstream(t, nil).URL, "/x", nil))
-		setPath(cfg, "server.max_concurrency", 1)
-		return start(t, cfg, options{}), d
-	}
-	escaped := func(t *testing.T, d *dummy) {
-		t.Helper()
-		child := d.events(t, "grandchild")
-		if len(child) != 1 {
-			t.Fatal("the descendant was not started")
-		}
-		// It leads a group of its own, unlike the ones that CLI-11 covers.
-		if len(groupMembers(child[0].Pid)) != 1 {
-			t.Fatal("the descendant did not leave the group, or is gone")
-		}
-	}
-	for name, b := range map[string]M{"parent_hangs": {"hang": true}, "parent_exits": {"stdout": "{}"}, "parent_fails": {"exit": 1}} {
-		t.Run("deadline_"+name, func(t *testing.T) {
-			t.Parallel()
-			p, d := world(t, "1s", b)
-			r := p.get(t, "/run")
-			wantError(t, r, 504, "EXECUTION_TIMEOUT")
-			if r.took > 2*time.Second {
-				t.Errorf("answered after %v, want at most 2s", r.took)
-			}
-			escaped(t, d)
-			freed(t, p, time.Second)
-		})
-	}
-	t.Run("output_limit", func(t *testing.T) {
-		t.Parallel()
-		p, d := world(t, "60s", M{"stdout_bytes": 5000, "linger": true})
-		r := p.get(t, "/run")
-		wantError(t, r, 502, "OUTPUT_LIMIT_EXCEEDED")
-		if r.took > 2*time.Second {
-			t.Errorf("answered after %v, although the limit was reached at once", r.took)
-		}
-		escaped(t, d)
-		freed(t, p, time.Second)
-	})
-	t.Run("disconnect", func(t *testing.T) {
-		t.Parallel()
-		p, d := world(t, "60s", M{"hang": true})
-		c := p.sendAndStay(t, "/run", "", "", true, func() bool { return len(d.events(t, "grandchild")) == 1 })
-		escaped(t, d)
-		c.Close()
-		freed(t, p, time.Second)
-		waitFor(t, 3*time.Second, "CANCELED in the log", func() bool { return p.canceled(t, "run") == 1 })
+		wantGroupGone(t, d, d.only(t).Pgid, time.Second)
 	})
 }
 
@@ -162,29 +104,32 @@ func TestCLI11_LeftoverAfterFailureIsStopped(t *testing.T) {
 	if len(d.events(t, "grandchild")) != 1 {
 		t.Fatal("the leftover process was not started")
 	}
-	wantGroupGone(t, d.only(t).Pgid, time.Second)
+	wantGroupGone(t, d, d.only(t).Pgid, time.Second)
 }
 
 // SPEC §9: exit_code is there only if there is one. A process that did not
-// start or that a signal ended has none.
+// start has none. TestCLI10_SignalHasNoExitCode is about processes that a
+// signal ended.
 func TestCLI10_FailureWithoutExitCode(t *testing.T) {
 	t.Parallel()
 	gone, broken := newDummy(t, "gone"), newDummy(t, "broken")
-	text := broken.path("text")
+	text := broken.path("text" + exeSuffix)
 	if err := os.WriteFile(text, []byte("not a program"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	sh := func(id, script string) M { return cliOp(id, "/"+id, "/bin/sh", A{"-c", script}, nil, nil) }
+	exit := func(code int) M {
+		id := fmt.Sprintf("exit_%d", code)
+		return cliOp(id, "/"+id, broken.exe, A{}, broken.env(M{"exit": code}), nil)
+	}
 	p := start(t, config(
 		cliOp("gone", "/gone", gone.exe, A{}, gone.env(nil), nil), cliOp("not_a_program", "/not_a_program", text, A{}, nil, nil),
-		sh("sigkill", "echo '{}'; kill -9 $$"), sh("sigterm", "kill -15 $$"), sh("sigsegv", "kill -11 $$"),
-		sh("exit_137", "exit 137"), sh("exit_255", "exit 255"),
+		exit(137), exit(255),
 	), options{})
 	if err := os.Remove(gone.exe); err != nil {
 		t.Fatal(err)
 	}
 	for id, code := range map[string]string{
-		"gone": "", "not_a_program": "", "sigkill": "", "sigterm": "", "sigsegv": "", "exit_137": "137", "exit_255": "255",
+		"gone": "", "not_a_program": "", "exit_137": "137", "exit_255": "255",
 	} {
 		t.Run(id, func(t *testing.T) {
 			e := wantError(t, p.get(t, "/"+id), 502, "EXECUTION_FAILED")

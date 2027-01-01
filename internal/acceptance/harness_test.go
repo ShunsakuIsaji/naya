@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -23,7 +24,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -43,14 +43,18 @@ var (
 func TestMain(m *testing.M) { os.Exit(runMain(m)) }
 
 func runMain(m *testing.M) int {
+	if err := prepareSystem(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	dir, err := os.MkdirTemp("", "naya-acceptance-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	defer os.RemoveAll(dir)
-	nayaBin = filepath.Join(dir, "naya")
-	dummyBin = filepath.Join(dir, "dummy")
+	nayaBin = filepath.Join(dir, "naya"+exeSuffix)
+	dummyBin = filepath.Join(dir, "dummy"+exeSuffix)
 
 	args := []string{"build", "-o", nayaBin}
 	if os.Getenv("NAYA_TEST_RACE") == "1" {
@@ -61,7 +65,7 @@ func runMain(m *testing.M) int {
 		args []string
 	}{
 		{"../..", append(args, "./cmd/naya")},
-		{".", []string{"build", "-o", dummyBin, "./testdata/dummy"}},
+		{".", []string{"build", "-ldflags=-s -w", "-o", dummyBin, "./testdata/dummy"}},
 	} {
 		cmd := exec.Command("go", b.args...)
 		cmd.Dir = b.dir
@@ -103,25 +107,6 @@ func freePort(t *testing.T) int {
 	}
 	defer l.Close()
 	return l.Addr().(*net.TCPAddr).Port
-}
-
-// deadPort returns a port that refuses connections until the test ends: it is
-// bound, so nobody else can use it, but nothing listens.
-func deadPort(t *testing.T) int {
-	t.Helper()
-	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { syscall.Close(fd) })
-	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
-		t.Fatal(err)
-	}
-	sa, err := syscall.Getsockname(fd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return sa.(*syscall.SockaddrInet4).Port
 }
 
 // pct percent-encodes everything except ASCII letters and digits.
@@ -317,17 +302,22 @@ type options struct {
 	debug bool
 	// stderr replaces the captured log if set.
 	stderr *os.File
+	// dir is the working directory of naya if set.
+	dir string
 	// wrap is put before the command line of naya and must exec it.
 	wrap []string
-	// tty becomes stdin and the controlling terminal if set.
+	// tty becomes stdin and the controlling terminal if set (Linux only).
 	tty *os.File
+	// ownConsole gives naya a console of its own instead of the one of the
+	// tests (Windows only).
+	ownConsole bool
 }
 
 // unset removes a variable from the minimal environment.
 const unset = "\x00unset"
 
 func environ(t *testing.T, env map[string]string) []string {
-	merged := map[string]string{"PATH": "/usr/bin:/bin", "HOME": t.TempDir(), "USER": "tester"}
+	merged := baseEnviron(t)
 	for k, v := range env {
 		merged[k] = v
 	}
@@ -343,10 +333,16 @@ func environ(t *testing.T, env map[string]string) []string {
 // runCLI runs a naya subcommand to completion.
 func runCLI(t *testing.T, env map[string]string, args ...string) (code int, stdout, stderr string) {
 	t.Helper()
+	return runCLIIn(t, "", env, args...)
+}
+
+// runCLIIn is runCLI in another working directory.
+func runCLIIn(t *testing.T, dir string, env map[string]string, args ...string) (code int, stdout, stderr string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, nayaBin, args...)
-	cmd.Env = environ(t, env)
+	cmd.Env, cmd.Dir = environ(t, env), dir
 	var o, e bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &o, &e
 	err := cmd.Run()
@@ -381,7 +377,8 @@ func launch(t *testing.T, cfgText string, port int, o options) *proc {
 		addr:   fmt.Sprintf("127.0.0.1:%d", port),
 		stderr: &lockedBuffer{}, stdout: &lockedBuffer{}, exited: make(chan struct{}),
 	}
-	p.cmd.Env = environ(t, o.env)
+	p.cmd.Env, p.cmd.Dir = environ(t, o.env), o.dir
+	setProcessAttributes(p.cmd, o)
 	p.cmd.Stdout, p.cmd.Stderr = p.stdout, p.stderr
 	if o.stderr != nil {
 		p.cmd.Stderr = o.stderr
@@ -390,7 +387,6 @@ func launch(t *testing.T, cfgText string, port int, o options) *proc {
 	var stdin io.Closer = io.NopCloser(nil)
 	if o.tty != nil {
 		p.cmd.Stdin = o.tty
-		p.cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
 	} else {
 		var err error
 		if stdin, err = p.cmd.StdinPipe(); err != nil {
@@ -402,6 +398,10 @@ func launch(t *testing.T, cfgText string, port int, o options) *proc {
 	}
 	go func() { p.cmd.Wait(); close(p.exited) }()
 	t.Cleanup(func() {
+		end := "stopped by the test"
+		if !p.running() {
+			end = p.cmd.ProcessState.String()
+		}
 		p.cmd.Process.Kill()
 		stdin.Close()
 		select {
@@ -413,7 +413,7 @@ func launch(t *testing.T, cfgText string, port int, o options) *proc {
 		if strings.Contains(log, "DATA RACE") || strings.Contains(log, "panic") {
 			t.Errorf("naya reported a data race or panic:\n%s", clip(log))
 		} else if t.Failed() {
-			t.Logf("naya stderr:\n%s", clip(log))
+			t.Logf("naya (pid %d, %s) stderr:\n%s", p.cmd.Process.Pid, end, clip(log))
 		}
 	})
 	return p
@@ -437,39 +437,19 @@ func (p *proc) connectable() bool {
 	return true
 }
 
-// listenPorts returns the ports on which this very process listens. Asking the
-// kernel, not the port, keeps other processes out of the answer.
+// listenPorts returns the ports on which this very process listens.
 func (p *proc) listenPorts() []int {
-	sockets := map[string]bool{}
-	fds, _ := filepath.Glob(fmt.Sprintf("/proc/%d/fd/*", p.cmd.Process.Pid))
-	for _, fd := range fds {
-		link, _ := os.Readlink(fd)
-		if inode, ok := strings.CutPrefix(link, "socket:["); ok {
-			sockets[strings.TrimSuffix(inode, "]")] = true
+	var out []int
+	for _, a := range p.listeners() {
+		if n := int(a.Port()); !slices.Contains(out, n) {
+			out = append(out, n)
 		}
 	}
-	if len(sockets) == 0 {
-		return nil
-	}
-	var ports []int
-	for _, table := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
-		b, _ := os.ReadFile(table)
-		for _, line := range strings.Split(string(b), "\n") {
-			f := strings.Fields(line)
-			if len(f) < 10 || f[3] != "0A" || !sockets[f[9]] {
-				continue
-			}
-			port, _ := strconv.ParseInt(f[1][strings.LastIndexByte(f[1], ':')+1:], 16, 32)
-			ports = append(ports, int(port))
-		}
-	}
-	return ports
+	return out
 }
 
 // accepts reports whether new connections reach this process.
 func (p *proc) accepts() bool { return slices.Contains(p.listenPorts(), p.port) && p.connectable() }
-
-const addrInUse = "address already in use"
 
 func prepare(t *testing.T, cfg M) (string, int) {
 	t.Helper()
@@ -506,7 +486,7 @@ func startText(t *testing.T, text string, port int, o options) *proc {
 		}
 		// Only a lost race for the port justifies another attempt. A redirected
 		// stderr hides the reason.
-		if attempt == 5 || o.stderr == nil && !strings.Contains(p.stderr.String(), addrInUse) {
+		if attempt == 5 || o.stderr == nil && !portTaken(p.stderr.String()) {
 			t.Fatalf("naya did not start (exit %d):\n%s\nconfig:\n%s", p.cmd.ProcessState.ExitCode(), p.stderr, clip(text))
 		}
 		next := freePort(t)
@@ -519,7 +499,13 @@ func startText(t *testing.T, text string, port int, o options) *proc {
 // configured port or any other.
 func refused(t *testing.T, text string, port int, env map[string]string) string {
 	t.Helper()
-	p := launch(t, text, port, options{env: env})
+	return refusedIn(t, "", text, port, env)
+}
+
+// refusedIn is refused in another working directory.
+func refusedIn(t *testing.T, dir, text string, port int, env map[string]string) string {
+	t.Helper()
+	p := launch(t, text, port, options{env: env, dir: dir})
 	deadline := time.Now().Add(10 * time.Second)
 	for p.running() {
 		if ports := p.listenPorts(); len(ports) > 0 {
@@ -534,7 +520,7 @@ func refused(t *testing.T, text string, port int, env map[string]string) string 
 		t.Errorf("exit code = %d, want 1\n%s", code, p.stderr)
 	}
 	out := p.stderr.String() + p.stdout.String()
-	if strings.Contains(out, addrInUse) {
+	if portTaken(out) {
 		t.Errorf("naya accepted the invalid configuration and tried to listen:\n%s", out)
 	}
 	return out
@@ -851,21 +837,19 @@ type dummy struct {
 	dir, exe, log string
 }
 
-// newDummy links the dummy executable into a fresh directory.
+// newDummy puts the dummy executable into a fresh directory. The name has no
+// extension; d.exe has the one of the system.
 func newDummy(t *testing.T, name string) *dummy {
 	t.Helper()
 	dir := t.TempDir()
-	d := &dummy{dir: dir, exe: filepath.Join(dir, name), log: filepath.Join(dir, "invocations.jsonl")}
-	if err := os.Link(dummyBin, d.exe); err != nil {
-		t.Fatal(err)
-	}
+	d := &dummy{dir: dir, exe: filepath.Join(dir, name+exeSuffix), log: filepath.Join(dir, "invocations.jsonl")}
+	placeDummy(t, d.exe)
 	t.Cleanup(func() {
-		// Kill what a failing test left behind; only processes of this dummy.
-		for _, pid := range d.pids(t) {
-			if exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid)); err == nil && exe == d.exe {
-				syscall.Kill(pid, syscall.SIGKILL)
-			}
+		if t.Failed() {
+			b, _ := os.ReadFile(d.log)
+			t.Logf("records of %s:\n%s", d.exe, clip(string(b)))
 		}
+		d.killLeftovers(t) // what a failing test left behind; only processes of this dummy
 	})
 	return d
 }
@@ -878,7 +862,16 @@ func (d *dummy) behavior(b M) string {
 	for k, v := range b {
 		m[k] = v
 	}
-	return mustJSON(m)
+	text := mustJSON(m)
+	if len(text) < 30_000 {
+		return text
+	}
+	// A variable has at most 32767 characters on Windows.
+	file := d.path(fmt.Sprintf("behavior-%x.json", sha256.Sum256([]byte(text))))
+	if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+		panic(err)
+	}
+	return "@" + file
 }
 
 func (d *dummy) path(name string) string { return filepath.Join(d.dir, name) }
@@ -886,6 +879,7 @@ func (d *dummy) path(name string) string { return filepath.Join(d.dir, name) }
 type event struct {
 	Event string
 	Pid   int
+	Ppid  int
 	Pgid  int
 	Argv  []string
 	Env   []string
@@ -893,6 +887,14 @@ type event struct {
 	Cwd   string
 	Bytes int
 	OK    bool
+	// Only on Windows: the processes in the same job and on the same console,
+	// whether the console has a visible window, and the executable that started
+	// this process.
+	Job      []int
+	JobError string `json:"job_error"`
+	Console  []int
+	Window   bool
+	Parent   string
 }
 
 func (d *dummy) events(t *testing.T, kind string) []event {
@@ -949,33 +951,38 @@ func (d *dummy) pids(t *testing.T) []int {
 
 func (d *dummy) waitStarts(t *testing.T, n int) {
 	t.Helper()
-	waitFor(t, 5*time.Second, fmt.Sprintf("%d dummy starts", n), func() bool { return len(d.starts(t)) >= n })
+	waitFor(t, startLimit, fmt.Sprintf("%d dummy starts", n), func() bool { return len(d.starts(t)) >= n })
 }
 
-// groupMembers lists live (non-zombie) processes of a process group.
-func groupMembers(pgid int) []int {
-	stats, _ := filepath.Glob("/proc/[0-9]*/stat")
-	var out []int
-	for _, f := range stats {
-		b, err := os.ReadFile(f)
-		if err != nil {
-			continue
+// wantGroupGone waits for the end of every process that the run of d with the
+// given process group has started.
+func wantGroupGone(t *testing.T, d *dummy, pgid int, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for {
+		left := groupMembers(d, pgid)
+		if len(left) == 0 {
+			return
 		}
-		s := string(b)
-		fields := strings.Fields(s[strings.LastIndexByte(s, ')')+1:])
-		if len(fields) < 3 || fields[0] == "Z" || fields[0] == "X" || fields[2] != strconv.Itoa(pgid) {
-			continue
+		if time.Now().After(deadline) {
+			t.Fatalf("processes %v of %s (group %d) still run after %v", left, d.exe, pgid, within)
 		}
-		pid, _ := strconv.Atoi(filepath.Base(filepath.Dir(f)))
-		out = append(out, pid)
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// pathList joins directories for the PATH variable.
+func pathList(dirs ...string) string { return strings.Join(dirs, string(os.PathListSeparator)) }
+
+// spellings returns paths as they are and as JSON writes them.
+func spellings(paths ...string) []string {
+	out := slices.Clone(paths)
+	for _, p := range paths {
+		if s := strings.Trim(mustJSON(p), `"`); s != p {
+			out = append(out, s)
+		}
 	}
 	return out
-}
-
-func wantGroupGone(t *testing.T, pgid int, within time.Duration) {
-	t.Helper()
-	waitFor(t, within, fmt.Sprintf("process group %d has no live member", pgid),
-		func() bool { return len(groupMembers(pgid)) == 0 })
 }
 
 // ---- refusal table ----

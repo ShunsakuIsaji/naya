@@ -101,20 +101,95 @@ curl http://127.0.0.1:8080/devices/dev-1
 - 起動時ログには、待ち受けアドレス（`address`）、`ambient` に依存する操作（`ambient_operations`）、CLI操作ごとに解決した `command` の絶対パス（`commands`）を示す。
 - ログはJSON Linesでstderrに出力する。`--debug` では、失敗したCLIのstderrの先頭も記録する。`ambient` の認証情報は検出できないため、通常は使わない。
 - 終了コードは、成功が0、設定や環境の誤りが1、使い方の誤りが2である。
-- SIGTERMかSIGINTで受付を止め、10秒の猶予後に残りの実行を終了する。
+- SIGTERMかSIGINTで受付を止め、10秒の猶予後に残りの実行を終了する。Windowsでは次節を参照。
 
 MVPは読み取り専用の操作とGETのみに対応する。動作環境はLinuxとWindows（x64）で、macOSは開発用途に限る。
 
+## Windows
+
+Windows 11とWindows Server 2022以降のx64に対応する。
+
+```powershell
+go build ./cmd/naya     # naya.exe ができる
+
+$env:DEVICE_API_TOKEN = "..."
+.\naya.exe validate -c examples\naya.yaml --check-env
+.\naya.exe serve -c examples\naya.yaml
+
+# 別のPowerShellから
+curl.exe http://127.0.0.1:8080/devices/dev-1
+```
+
+### 終了
+
+- Ctrl+CかCtrl+Breakで受付を止め、10秒の猶予後に残りの実行を終了する。
+- コンソールのウィンドウを閉じた場合も同じ手順を始めるが、Windowsが猶予の途中でnayaを打ち切ることがある。実行中の操作を完了させたい場合はCtrl+Cを使う。
+- naya自身が強制終了された場合も、実行中のCLIとその子孫プロセスは終了する。
+
+### `command`
+
+- コマンド名か、`C:\...` のような絶対パスを書く。YAMLでは引用符なしか単一引用符で書く（二重引用符の中の `\` はエスケープになる）。
+- 名前は `PATH` から探す。カレントディレクトリからは探さない。
+- `.exe` と `.com` は拡張子を省ける。スクリプトは `tool.cmd` のように拡張子まで書く。
+
+`naya validate` は、どのOSでも同じ結果になるように設定の構造だけを検査する。`command` の解決と、次の環境変数の規則は `--check-env` と `serve` で検査する。
+
+### `credentials` と環境変数
+
+どちらの場合も、プログラムの動作に必要な `SystemRoot`、`TEMP`、`ProgramFiles` などを渡す。一覧は [SPEC.md](SPEC.md) §7.4にある。
+
+- `ambient` — さらに `HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`APPDATA`、`LOCALAPPDATA`、`USERNAME`、`PATH` を渡す。
+- `explicit` — `HOME`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA` を存在しないパスにし、`PATH` の既定値を `System32` とWindowsのディレクトリにする。
+
+`env` では、`HOME`、`USERPROFILE`、`HOMEDRIVE`、`HOMEPATH`、`APPDATA`、`LOCALAPPDATA` を指定できない。名前の大文字と小文字は区別しないので、`Path` と `PATH` を両方書くと起動エラーになる。
+
+### スクリプト
+
+`.cmd` と `.bat` はシステムの `cmd.exe`、`.ps1` はWindows PowerShell 5.1で実行する。命令として解釈される文字を防ぐため、次の入力値は `pattern` が許していても400になる。この制約はOpenAPIにも現れる。
+
+| 拡張子 | 拒否する値 |
+|---|---|
+| `.cmd`、`.bat` | `"` `%` `!` `^` `&` `\|` `<` `>` を含む値、`\` で終わる値 |
+| `.ps1` | `"` を含む値、`\` で終わる値、引数の先頭で `–` `—` `―` から始まる値 |
+
+設定に書いた固定の引数にも同じ種類の制限があり、違反は起動エラーになる。
+
+バッチファイルでは、引数を `"%~1"` のように引用符で囲む。囲まないと、空白などで引数が分かれる。
+
+```bat
+@echo off
+chcp 65001 >nul
+tool.exe --id "%~1"
+exit /b %ERRORLEVEL%
+```
+
+PowerShellでは、エラーで止まるようにし、呼び出したプログラムの終了コードを返す。何もしないと、途中で失敗しても終了コード0で終わり、成功とみなされることがある。
+
+```powershell
+param([string]$Id)
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+tool.exe --id $Id
+exit $LASTEXITCODE
+```
+
+- 出力はUTF-8に限る。他の文字コードは変換せず、失敗（`EXTRACTION_FAILED`）になる。
+- PowerShellの実行ポリシーは変更しない。ポリシーが `.ps1` を禁止していれば `EXECUTION_FAILED` になる。
+- PowerShell 5.1は、スクリプトから別のプログラムを呼ぶときに空文字の引数を落とす。
+- PowerShell 7を使う場合は、`command: pwsh` とし、`args` に `-NoProfile`、`-File`、スクリプトのパスを書く。この場合、上の表の制約は自動では加わらないので、`pattern` で絞る。
+- 長すぎる引数（バッチファイルでは全体で約8000文字）は `EXECUTION_FAILED` になる。
+
 ## What naya does not guarantee
 
-- エージェントがCLIや外部APIを直接使うことや、`~/.aws` や環境変数を自分で読むことは防げない。
+- エージェントがCLIや外部APIを直接使うことや、`~/.aws`（Windowsでは `%USERPROFILE%\.aws`）や環境変数を自分で読むことは防げない。
 - 設定ファイルの改ざんは防げない。
 - `server.auth: none` では、同じマシンの他のユーザーも操作を呼び出せる。共用マシンでは `bearer` を使う。
 - 外部の応答は、スキーマを満たしても安全とは限らない。エージェントへの指示が含まれうる。
 - 秘密の検出は、`secret_env` で読み込んだ値の原文だけが対象である。Base64化や分割などで変形された秘密と、`ambient` でCLIが自分で取得する認証情報は検出できない。
 - `read_only: true` は管理者の宣言であり、nayaは真偽を検証しない。実際の権限はIAMなど外部側で絞る。
+- スクリプトの中で引数がどう扱われるかは、nayaには検証できない。
 - 抽出式の意味が正しいことは検証できない。
-- 自分でプロセスグループを離れたプロセスやSSH先で動き続けるコマンドの終了、naya自身が強制終了された場合の後始末は保証しない。抽出処理のメモリ使用量も厳密には制限しない。
+- 自分でプロセスグループを離れたプロセスやSSH先で動き続けるコマンドの終了、Linuxでnaya自身が強制終了された場合の後始末は保証しない。Windowsでは、タスクスケジューラ、サービス、WMIなどを通じて起動したプロセスの終了を保証しない。抽出処理のメモリ使用量も厳密には制限しない。
 
 ### 抽出式の既知の制限
 
@@ -146,7 +221,7 @@ MCPへの対応は将来的なアダプターとして検討するが、初期�
 
 ## Project status
 
-SPEC v0.2のMVPを実装済みである。設定例のAWS CLI操作は、AWS CLI v2.44.11とローカルの模擬サーバーで、一覧あり、0件、アクセス拒否の3通りを確認した（2026-12-31）。実際のAWSではまだ確認していない。
+SPEC v0.2のMVPを実装済みである。Windowsへの対応は実装したが、動作の確認はこれからである。設定例のAWS CLI操作は、AWS CLI v2.44.11とローカルの模擬サーバーで、一覧あり、0件、アクセス拒否の3通りを確認した（2026-12-31）。実際のAWSではまだ確認していない。
 
 - [SPEC.md](SPEC.md) — 技術仕様
 - [ACCEPTANCE.md](ACCEPTANCE.md) — 受け入れ条件

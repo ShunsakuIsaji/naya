@@ -19,32 +19,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
 
-// deafPort returns a port on which connections are never established: it
-// listens, nobody accepts, and the queue is full, so the kernel drops further
-// attempts without an answer.
+// deafPort returns a port on which connections are never established: attempts
+// get no answer, neither an acceptance nor a refusal.
 func deafPort(t *testing.T) int {
 	t.Helper()
-	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { syscall.Close(fd) })
-	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Listen(fd, 0); err != nil {
-		t.Fatal(err)
-	}
-	sa, err := syscall.Getsockname(fd)
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := sa.(*syscall.SockaddrInet4).Port
+	port := silentPort(t)
 	// Full means that several attempts in a row get no answer.
 	for unanswered, tries := 0, 0; unanswered < 3; tries++ {
 		if tries == 50 {
@@ -93,7 +76,7 @@ func TestHTP10_ConnectionThatIsNeverEstablished(t *testing.T) {
 				continue
 			}
 			wantError(t, r, 504, "EXECUTION_TIMEOUT")
-			if r.took < 200*time.Millisecond || r.took > 1200*time.Millisecond {
+			if r.took < 200*time.Millisecond-clockTick || r.took > 1200*time.Millisecond {
 				t.Errorf("answered after %v, want between 200ms and 1.2s", r.took)
 			}
 		}

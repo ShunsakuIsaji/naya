@@ -2,16 +2,12 @@ package acceptance
 
 import (
 	"errors"
-	"fmt"
 	"net"
-	"os"
+	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 )
 
 // SPEC §15: 0 for success, 1 for the configuration and the environment, 2 for
@@ -64,28 +60,6 @@ func TestCFG17_ExitCodes(t *testing.T) {
 	}
 }
 
-// listenAddresses is like listenPorts, with the addresses of /proc/net/tcp.
-func (p *proc) listenAddresses(t *testing.T) []string {
-	t.Helper()
-	var out []string
-	ports := p.listenPorts()
-	for _, table := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
-		b, _ := os.ReadFile(table)
-		for _, line := range strings.Split(string(b), "\n") {
-			f := strings.Fields(line)
-			if len(f) < 10 || f[3] != "0A" {
-				continue
-			}
-			i := strings.LastIndexByte(f[1], ':')
-			port, _ := strconv.ParseInt(f[1][i+1:], 16, 32)
-			if slices.Contains(ports, int(port)) {
-				out = append(out, fmt.Sprintf("%s:%d", f[1][:i], port))
-			}
-		}
-	}
-	return out
-}
-
 // SPEC §3.2: the default of `listen` is 127.0.0.1:8080. The port is fixed, so
 // it may be in use by somebody else. Then naya must have failed because of
 // exactly this address; any other default would have started.
@@ -101,8 +75,7 @@ func TestCFG_DefaultListenAddress(t *testing.T) {
 		p := launch(t, text, 8080, options{})
 		waitFor(t, 15*time.Second, "naya listens or exits", func() bool { return !p.running() || len(p.listenPorts()) > 0 })
 		if p.running() {
-			// 127.0.0.1 in the byte order of the kernel table.
-			if got := p.listenAddresses(t); !slices.Equal(got, []string{"0100007F:8080"}) {
+			if got := p.listeners(); !slices.Equal(got, []netip.AddrPort{netip.MustParseAddrPort(address)}) {
 				t.Errorf("naya listens on %v, want only %s", got, address)
 			}
 			if got := p.startup(t)["address"]; got != address {
@@ -110,11 +83,11 @@ func TestCFG_DefaultListenAddress(t *testing.T) {
 			}
 			return
 		}
-		if log := p.stderr.String(); !strings.Contains(log, addrInUse) || !strings.Contains(log, address) {
+		if log := p.stderr.String(); !portTaken(log) || !strings.Contains(log, address) {
 			t.Fatalf("naya did not try to listen on %s: %s", address, log)
 		}
 		l, err := net.Listen("tcp", address)
-		if errors.Is(err, syscall.EADDRINUSE) {
+		if errors.Is(err, errAddrInUse) {
 			t.Logf("%s is in use, and naya says so", address)
 			return
 		}
@@ -124,51 +97,4 @@ func TestCFG_DefaultListenAddress(t *testing.T) {
 		l.Close() // free again, so there is a clearer answer to get
 	}
 	t.Fatalf("%s was free each time, but naya could not use it", address)
-}
-
-// terminal opens a new pseudo terminal.
-func terminal(t *testing.T) (master, slave *os.File) {
-	t.Helper()
-	master, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { master.Close() })
-	control := func(request uintptr, v *int32) {
-		if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, master.Fd(), request, uintptr(unsafe.Pointer(v))); e != 0 {
-			t.Fatal(e)
-		}
-	}
-	var n, unlock int32
-	control(syscall.TIOCSPTLCK, &unlock)
-	control(syscall.TIOCGPTN, &n)
-	slave, err = os.OpenFile(fmt.Sprintf("/dev/pts/%d", n), os.O_RDWR|syscall.O_NOCTTY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { slave.Close() })
-	return master, slave
-}
-
-// SPEC §7.3: a CLI has no TTY, even if naya itself was started from one. Tools
-// that ask for a password open /dev/tty regardless of their stdin.
-func TestCLI09_NoTerminal(t *testing.T) {
-	t.Parallel()
-	_, slave := terminal(t)
-	script := `if (: < /dev/tty) 2>/dev/null; then dev=true; else dev=false; fi
-if [ -t 0 ] || [ -t 1 ] || [ -t 2 ]; then std=true; else std=false; fi
-read -r stat < /proc/$$/stat
-set -- ${stat##*) }
-printf '{"dev":%s,"std":%s,"tty":%s}' $dev $std $5`
-	op := cliOp("run", "/run", "/bin/sh", A{"-c", script}, nil, nil)
-	p := start(t, config(op), options{tty: slave})
-	// naya itself does have one, or the test would prove nothing.
-	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", p.cmd.Process.Pid))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f := strings.Fields(string(b[strings.LastIndexByte(string(b), ')')+1:])); f[4] == "0" {
-		t.Fatal("naya has no controlling terminal")
-	}
-	wantBody(t, p.get(t, "/run"), `{"dev":false,"std":false,"tty":0}`)
 }

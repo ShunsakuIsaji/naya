@@ -10,7 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -175,6 +177,29 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	}
 }
 
+// TestMain lets the test executable stand in for /bin/echo, see echoCommand.
+func TestMain(m *testing.M) {
+	if runtime.GOOS == "windows" && os.Getenv("NAYA_TEST_ECHO") != "" {
+		fmt.Println(strings.Join(os.Args[1:], " "))
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// echoCommand returns a program that prints its arguments. On Windows, echo is
+// a command of the shell only.
+func echoCommand(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		return "/bin/echo"
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exe
+}
+
 // panicConfig has one HTTP operation and one CLI operation behind bearer auth,
 // with a single execution slot.
 func panicConfig(t *testing.T, listen, upstream string) *config.Config {
@@ -207,12 +232,13 @@ operations:
     timeout: 5s
     input: INPUT
     cli:
-      command: /bin/echo
+      command: %q
       args: ["{}", "{{v}}"]
       credentials: explicit
+      env: {NAYA_TEST_ECHO: {value: "1"}}
     response: {format: text, extract: "{}"}
     output: OUTPUT
-`, listen, upstream)
+`, listen, upstream, echoCommand(t))
 	text = strings.NewReplacer(
 		"INPUT", `{type: object, required: [v], additionalProperties: false, properties: {v: {type: string, maxLength: 64, pattern: "^[a-z0-9-]+$"}}}`,
 		"OUTPUT", `{type: object, additionalProperties: true, properties: {}}`).Replace(text)

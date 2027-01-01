@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"encoding/json"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -296,9 +297,13 @@ operations:
 }
 
 func TestAmbientEnvironmentWithoutBaseVariables(t *testing.T) {
+	command, err := os.Executable() // any program that exists
+	if err != nil {
+		t.Fatal(err)
+	}
 	d := cliDoc(l{"x"}, m{})
 	holder, _ := at(d, "cli.credentials")
-	holder["credentials"], holder["command"] = "ambient", "/bin/true"
+	holder["credentials"], holder["command"] = "ambient", command
 	c := mustParse(t, d)
 	lookup := func(k string) (string, bool) { return "leaked", strings.HasPrefix(k, "AWS_") }
 	if err := c.ResolveEnv(lookup); err != nil {

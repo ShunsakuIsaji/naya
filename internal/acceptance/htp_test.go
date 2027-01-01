@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -210,6 +211,11 @@ var goResolver = map[string]string{"GODEBUG": "netdns=go"}
 
 func TestHTP06_Unreachable(t *testing.T) {
 	t.Parallel()
+	env := offline(t)
+	if env == nil {
+		env = map[string]string{}
+	}
+	maps.Copy(env, goResolver)
 	tlsServer := makeUpstream(t, nil, true)
 	plain := newUpstream(t, nil)
 	op := func(id, base string) M { return httpOp(id, "/"+id, base, "/x", nil) }
@@ -218,7 +224,7 @@ func TestHTP06_Unreachable(t *testing.T) {
 		op("unresolved", "http://"+offlineHost),
 		op("untrusted", tlsServer.URL),
 		op("not_tls", strings.Replace(plain.URL, "http://", "https://", 1)),
-	), options{env: goResolver})
+	), options{env: env})
 	for _, id := range []string{"refused", "unresolved", "untrusted", "not_tls"} {
 		t.Run(id, func(t *testing.T) {
 			wantError(t, p.get(t, "/"+id), 502, "UPSTREAM_UNREACHABLE")
@@ -360,7 +366,7 @@ func TestHTP10_StalledUpstreamTimesOut(t *testing.T) {
 		t.Run(id, func(t *testing.T) {
 			r := p.get(t, "/"+id)
 			wantError(t, r, 504, "EXECUTION_TIMEOUT")
-			if r.took < time.Second || r.took > 2*time.Second {
+			if r.took < time.Second-clockTick || r.took > 2*time.Second {
 				t.Errorf("answered after %v, want between 1s and 2s", r.took)
 			}
 		})

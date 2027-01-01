@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"syscall"
@@ -18,40 +17,16 @@ import (
 // that the kernel uses it from the start.
 var smallBufferDialer = net.Dialer{Timeout: 5 * time.Second, Control: func(_, _ string, c syscall.RawConn) error {
 	var err error
-	if e := c.Control(func(fd uintptr) { err = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 4096) }); e != nil {
+	if e := c.Control(func(fd uintptr) { err = setReceiveBuffer(fd, 4096) }); e != nil {
 		return e
 	}
 	return err
 }}
 
-// tcpTable maps {local port, remote port} to {inode, tx_queue, rx_queue}.
-func tcpTable(t *testing.T) map[[2]int][3]int {
-	t.Helper()
-	b, err := os.ReadFile("/proc/net/tcp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	hex := func(s string) int {
-		n, _ := strconv.ParseInt(s[strings.IndexByte(s, ':')+1:], 16, 64)
-		return int(n)
-	}
-	table := map[[2]int][3]int{}
-	for _, line := range strings.Split(string(b), "\n")[1:] {
-		f := strings.Fields(line)
-		if len(f) < 10 {
-			continue
-		}
-		inode, _ := strconv.Atoi(f[9])
-		tx, _, _ := strings.Cut(f[4], ":")
-		table[[2]int{hex(f[1]), hex(f[2])}] = [3]int{inode, hex(":" + tx), hex(f[4])}
-	}
-	return table
-}
-
 // unreadConn is a connection whose client never reads.
 type unreadConn struct {
 	server, client int // ports
-	first          int // size of the first response, 0 if it cannot fit
+	conn           net.Conn
 }
 
 func dialUnread(t *testing.T, p *proc) (net.Conn, unreadConn) {
@@ -61,20 +36,14 @@ func dialUnread(t *testing.T, p *proc) (net.Conn, unreadConn) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { conn.Close() })
-	return conn, unreadConn{server: p.port, client: conn.LocalAddr().(*net.TCPAddr).Port}
+	return conn, unreadConn{server: p.port, client: conn.LocalAddr().(*net.TCPAddr).Port, conn: conn}
 }
 
-// held reports whether naya still has its side of the connection open. A
-// connection that naya has closed may stay in the kernel, without an inode.
-func (c unreadConn) held(table map[[2]int][3]int) bool {
-	return table[[2]int{c.server, c.client}][0] != 0
-}
+// held reports whether naya still has its side of the connection open.
+func (c unreadConn) held(table tcpConnections) bool { return table.held(c.server, c.client) }
 
-// written returns how many bytes naya has written: those in its send buffer and
-// those in the client's receive buffer.
-func (c unreadConn) written(table map[[2]int][3]int) int {
-	return table[[2]int{c.server, c.client}][1] + table[[2]int{c.client, c.server}][2]
-}
+// written returns how many bytes naya has written, as far as the system tells.
+func (c unreadConn) written(table tcpConnections) int { return table.waiting(c.server, c.conn) }
 
 func bigTextOp(upstream string) M {
 	op := httpOp("big", "/big/{n}", upstream, "/{{n}}", M{"n": M{"type": "integer", "minimum": 1, "maximum": 16 << 20}})
@@ -124,15 +93,17 @@ func wantReleased(t *testing.T, conns []unreadConn) {
 	for deadline := time.Now().Add(unreadLimit); clear < 3; time.Sleep(20 * time.Millisecond) {
 		table := tcpTable(t)
 		held = 0
+		last := ""
 		for _, c := range conns {
 			if c.held(table) {
 				held++
+				last = table.describe(c.server, c.client)
 			}
 		}
 		if clear++; held > 0 {
 			clear = 0
 			if time.Now().After(deadline) {
-				t.Fatalf("naya still holds %d of %d connections of clients that do not read after %v, want 0", held, len(conns), unreadLimit)
+				t.Fatalf("naya still holds %d of %d connections of clients that do not read after %v, want 0 (%s)", held, len(conns), unreadLimit, last)
 			}
 		}
 	}

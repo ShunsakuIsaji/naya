@@ -95,9 +95,10 @@ func TestSEC03_OpenAPIHidesExecutors(t *testing.T) {
 	setPath(cfg, "server.auth", M{"bearer": M{"secret_env": "HIDDEN_TOKEN_VAR"}})
 	vars := map[string]string{"HIDDEN_KEY_VAR": secret, "HIDDEN_TOKEN_VAR": token, "HIDDEN_SOURCE_VAR": "hidden-source-value"}
 	banned := []string{
-		secret, token, "HIDDEN_", "hidden-", "X-Hidden", "very-distinct-tool", d.dir, u.URL, strings.TrimPrefix(u.URL, "http://"),
+		secret, token, "HIDDEN_", "hidden-", "X-Hidden", "very-distinct-tool", u.URL, strings.TrimPrefix(u.URL, "http://"),
 		"DUMMY", "secret_env", "base_url",
 	}
+	banned = append(banned, spellings(d.dir)...)
 	p := start(t, cfg, options{env: vars})
 	r := p.get(t, "/openapi.json", "Authorization", "Bearer "+token)
 	wantOK(t, r)
