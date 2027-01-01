@@ -13,8 +13,6 @@ on:
         description: Create a draft, which only becomes public once you publish it
         type: boolean
         default: true
-  push: # TEMPORARY: tests everything but the release job
-    branches: [claude/release-binaries]
 
 permissions:
   contents: read
@@ -23,7 +21,7 @@ concurrency:
   group: release
 
 env:
-  VERSION: ${{ inputs.version || 'v0.0.0-test' }}
+  VERSION: ${{ inputs.version }}
 
 jobs:
   build:
@@ -129,7 +127,7 @@ jobs:
 
   release:
     needs: smoke
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' # elsewhere, only test the build
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

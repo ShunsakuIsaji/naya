@@ -84,6 +84,8 @@ Go 1.27.5以降が必要である。動作環境はLinuxとWindows（x64）で�
 
 1\. リポジトリのルートでビルドする。単一のバイナリができる。
 
+macOSとWindows（x64）では、ビルドの代わりに[Releases](https://github.com/ShunsakuIsaji/naya/releases)のファイルを展開して使える。この例を動かすには、その場合も `go` が必要である。ファイルは `SHA256SUMS` で照合できる。署名していないため、初回はOSが起動を止めることがある。入手元とハッシュを確かめたうえで、macOSでは `xattr -d com.apple.quarantine ./naya`、Windowsでは `Unblock-File .\naya.exe` を実行する。
+
 <!-- run: sh build -->
 ```bash
 go build ./cmd/naya
