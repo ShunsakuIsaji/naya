@@ -244,12 +244,35 @@ func TestCLI07_ExplicitEnvironment(t *testing.T) {
 	behavior := d.behavior(M{"stdout": "{}"})
 	env := M{"DUMMY": M{"value": behavior}, "FIXED": M{"value": "v1"}, "COPIED": M{"from_env": "SOURCE_VAR"}, "KEY": M{"secret_env": "MY_SECRET"}}
 	penv := parentEnv()
+	// naya has everything that `ambient` would pass on, HOMEDRIVE, HOMEPATH and
+	// USERNAME on Windows among it.
+	for k, v := range ambientVariables(t) {
+		penv[k] = v
+	}
 	penv["MY_SECRET"] = secret
 	p := start(t, config(cliOp("run", "/run", d.exe, A{}, env, nil)), options{env: penv})
 	wantOK(t, p.get(t, "/run"))
 	got := d.only(t).Env
 	want := expectedEnviron(t, "explicit", penv, got)
 	want["DUMMY"], want["FIXED"], want["COPIED"], want["KEY"] = behavior, "v1", "from-parent", secret
+	wantEnv(t, got, want)
+}
+
+// What naya itself lacks is not made up, apart from HOME and PATH and, on
+// Windows, the other replaced paths of SPEC §7.4.
+func TestCLI07_ExplicitWithoutBaseVariables(t *testing.T) {
+	t.Parallel()
+	d := newDummy(t, "tool")
+	behavior := d.behavior(M{"stdout": "{}"})
+	penv := parentEnv()
+	for _, k := range inheritedVariables {
+		penv[k] = unset
+	}
+	p := start(t, config(cliOp("run", "/run", d.exe, A{}, M{"DUMMY": M{"value": behavior}}, nil)), options{env: penv})
+	wantOK(t, p.get(t, "/run"))
+	got := d.only(t).Env
+	want := expectedEnviron(t, "explicit", penv, got)
+	want["DUMMY"] = behavior
 	wantEnv(t, got, want)
 }
 

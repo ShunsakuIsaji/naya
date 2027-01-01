@@ -2,14 +2,18 @@ package acceptance
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 // programs are the kinds of `command` that naya starts in different ways. Each
@@ -245,6 +249,261 @@ func TestWIN03_GracePeriodEnds(t *testing.T) {
 			wantAllGone(t, p, d, time.Second)
 		})
 	}
+}
+
+var (
+	createPseudoConsole   = kernel32.NewProc("CreatePseudoConsole")
+	closePseudoConsole    = kernel32.NewProc("ClosePseudoConsole")
+	initAttributeList     = kernel32.NewProc("InitializeProcThreadAttributeList")
+	updateAttribute       = kernel32.NewProc("UpdateProcThreadAttribute")
+	deleteAttributeList   = kernel32.NewProc("DeleteProcThreadAttributeList")
+	errInsufficientBuffer = syscall.Errno(122)
+)
+
+// startupInfoEx is STARTUPINFOEXW.
+type startupInfoEx struct {
+	syscall.StartupInfo
+	attributes unsafe.Pointer
+}
+
+// newPseudoConsole returns a console without a window and a function that closes
+// it. That function may block until every process on the console has ended, and
+// only its first call has an effect.
+func newPseudoConsole(t *testing.T) (console uintptr, closeIt func()) {
+	t.Helper()
+	inRead, inWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outRead, outWrite, err := os.Pipe()
+	if err != nil {
+		inRead.Close()
+		inWrite.Close()
+		t.Fatal(err)
+	}
+	const size = 25<<16 | 80 // COORD: 80 columns, 25 rows
+	r, _, _ := createPseudoConsole.Call(size, inRead.Fd(), outWrite.Fd(), 0, uintptr(unsafe.Pointer(&console)))
+	// The console has duplicates of its ends.
+	inRead.Close()
+	outWrite.Close()
+	if uint32(r) != 0 {
+		inWrite.Close()
+		outRead.Close()
+		t.Fatalf("CreatePseudoConsole: HRESULT %#x", uint32(r))
+	}
+	// Closing can wait until the output is read, so it is read all the time.
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		io.Copy(io.Discard, outRead)
+	}()
+	closeIt = sync.OnceFunc(func() { closePseudoConsole.Call(console) })
+	t.Cleanup(func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			closeIt() // waits for a call that is still running
+			<-drained
+			inWrite.Close()
+			outRead.Close()
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("the pseudo console could not be closed")
+		}
+	})
+	return console, closeIt
+}
+
+// createOnConsole starts a process on a pseudo console, with files as its
+// standard handles. os/exec cannot pass the console on.
+func createOnConsole(console uintptr, exe string, args, env []string, files [3]*os.File) (*os.Process, error) {
+	var size uintptr
+	if r, _, err := initAttributeList.Call(0, 2, 0, uintptr(unsafe.Pointer(&size))); r != 0 || err != errInsufficientBuffer {
+		return nil, fmt.Errorf("size of the attribute list: %v", err)
+	}
+	list := make([]uintptr, (size+unsafe.Sizeof(size)-1)/unsafe.Sizeof(size)) // aligned for pointers
+	if r, _, err := initAttributeList.Call(uintptr(unsafe.Pointer(&list[0])), 2, 0, uintptr(unsafe.Pointer(&size))); r == 0 {
+		return nil, fmt.Errorf("InitializeProcThreadAttributeList: %w", err)
+	}
+	// The list refers to this array until it is deleted.
+	handles := make([]syscall.Handle, len(files))
+	defer func() {
+		deleteAttributeList.Call(uintptr(unsafe.Pointer(&list[0])))
+		runtime.KeepAlive(handles)
+	}()
+	for i, f := range files {
+		handles[i] = syscall.Handle(f.Fd())
+		if err := syscall.SetHandleInformation(handles[i], syscall.HANDLE_FLAG_INHERIT, syscall.HANDLE_FLAG_INHERIT); err != nil {
+			return nil, fmt.Errorf("SetHandleInformation: %w", err)
+		}
+	}
+	const attributeHandleList, attributePseudoConsole = 0x00020002, 0x00020016
+	if r, _, err := updateAttribute.Call(uintptr(unsafe.Pointer(&list[0])), 0, attributeHandleList,
+		uintptr(unsafe.Pointer(&handles[0])), uintptr(len(handles))*unsafe.Sizeof(handles[0]), 0, 0); r == 0 {
+		return nil, fmt.Errorf("attribute for the handles: %w", err)
+	}
+	// Here the value is the console handle itself, not a pointer to it.
+	if r, _, err := updateAttribute.Call(uintptr(unsafe.Pointer(&list[0])), 0, attributePseudoConsole,
+		console, unsafe.Sizeof(console), 0, 0); r == 0 {
+		return nil, fmt.Errorf("attribute for the console: %w", err)
+	}
+
+	line := syscall.EscapeArg(exe)
+	for _, a := range args {
+		line += " " + syscall.EscapeArg(a)
+	}
+	exePtr, err := syscall.UTF16PtrFromString(exe)
+	if err != nil {
+		return nil, err
+	}
+	linePtr, err := syscall.UTF16PtrFromString(line)
+	if err != nil {
+		return nil, err
+	}
+	var block []uint16
+	for _, v := range env {
+		u, err := syscall.UTF16FromString(v) // with the final zero
+		if err != nil {
+			return nil, err
+		}
+		block = append(block, u...)
+	}
+	block = append(block, 0)
+
+	si := new(startupInfoEx)
+	si.Cb = uint32(unsafe.Sizeof(*si))
+	// Without this flag the standard handles would be those of the console.
+	si.Flags = syscall.STARTF_USESTDHANDLES
+	si.StdInput, si.StdOutput, si.StdErr = handles[0], handles[1], handles[2]
+	si.attributes = unsafe.Pointer(&list[0])
+	const extendedStartupInfoPresent = 0x00080000
+	var pi syscall.ProcessInformation
+	if err := syscall.CreateProcess(exePtr, linePtr, nil, nil, true, syscall.CREATE_UNICODE_ENVIRONMENT|extendedStartupInfoPresent,
+		&block[0], nil, &si.StartupInfo, &pi); err != nil {
+		return nil, fmt.Errorf("CreateProcess: %w", err)
+	}
+	syscall.CloseHandle(pi.Thread)
+	// The ID belongs to this process for as long as this handle is open.
+	defer syscall.CloseHandle(pi.Process)
+	process, err := os.FindProcess(int(pi.ProcessId))
+	if err != nil {
+		syscall.TerminateProcess(pi.Process, 1)
+	}
+	return process, err
+}
+
+// launchOnConsole is launch on a pseudo console. The log goes through a pipe.
+func launchOnConsole(t *testing.T, console uintptr, cfgText string, port int) *proc {
+	t.Helper()
+	p := &proc{
+		port: port, addr: fmt.Sprintf("127.0.0.1:%d", port),
+		stderr: &lockedBuffer{}, stdout: &lockedBuffer{}, exited: make(chan struct{}),
+	}
+	args := []string{"serve", "-c", writeConfig(t, cfgText), "--debug"}
+	env := environ(t, nil)
+	var ours, theirs [3]*os.File
+	closeAll := func(files [3]*os.File) {
+		for _, f := range files {
+			if f != nil {
+				f.Close()
+			}
+		}
+	}
+	for i := range ours {
+		r, w, err := os.Pipe()
+		if err != nil {
+			closeAll(ours)
+			closeAll(theirs)
+			t.Fatal(err)
+		}
+		if i == 0 {
+			theirs[i], ours[i] = r, w
+		} else {
+			ours[i], theirs[i] = r, w
+		}
+	}
+	process, err := createOnConsole(console, nayaBin, args, env, theirs)
+	closeAll(theirs) // naya has the only ones now, so they end with it
+	if err != nil {
+		closeAll(ours)
+		t.Fatal(err)
+	}
+	p.cmd = &exec.Cmd{Path: nayaBin, Args: append([]string{nayaBin}, args...), Process: process}
+	var output sync.WaitGroup
+	output.Go(func() { io.Copy(p.stdout, ours[1]) })
+	output.Go(func() { io.Copy(p.stderr, ours[2]) })
+	go func() {
+		p.cmd.ProcessState, _ = process.Wait()
+		output.Wait()
+		closeAll(ours)
+		close(p.exited)
+	}()
+	t.Cleanup(func() {
+		process.Kill()
+		select {
+		case <-p.exited:
+		case <-time.After(5 * time.Second):
+			t.Error("naya could not be stopped")
+		}
+		log := p.stderr.String()
+		if strings.Contains(log, "DATA RACE") || strings.Contains(log, "panic") {
+			t.Errorf("naya reported a data race or panic:\n%s", clip(log))
+		} else if t.Failed() {
+			t.Logf("naya (pid %d) stderr:\n%s", process.Pid, clip(log))
+		}
+	})
+	return p
+}
+
+// SPEC §7.4: closing the console starts the same procedure as Ctrl+C. The
+// system may cut the grace period short, so nothing runs here.
+func TestWIN03_ConsoleIsClosed(t *testing.T) {
+	t.Parallel()
+	var p *proc
+	var closeConsole func()
+	for attempt := 1; ; attempt++ {
+		text, port := prepare(t, baseHTTP())
+		var console uintptr
+		console, closeConsole = newPseudoConsole(t)
+		p = launchOnConsole(t, console, text, port)
+		waitFor(t, 15*time.Second, "naya listens or exits", func() bool { return !p.running() || p.accepts() })
+		if p.running() {
+			break
+		}
+		if attempt == 5 || !portTaken(p.stderr.String()) {
+			t.Fatalf("naya did not start (%v):\n%s", p.cmd.ProcessState, p.stderr)
+		}
+	}
+	p.startup(t)
+	// An answered request shows that serve has finished starting.
+	wantError(t, p.get(t, "/none"), 404, "OPERATION_NOT_FOUND")
+	// The record of that request may come late, so it does not count.
+	own := func(log []M) (n int) {
+		for _, m := range log {
+			if _, ok := m["request_id"]; !ok {
+				n++
+			}
+		}
+		return n
+	}
+	before := own(p.logLines(t))
+
+	go closeConsole() // older systems return only after naya has ended
+	waitExit(t, p, 10*time.Second)
+	if p.accepts() {
+		t.Error("new connections are still accepted")
+	}
+	// Ending by the system leaves no record. The wording is not specified.
+	if log := p.wholeLog(t); own(log) <= before {
+		t.Errorf("nothing was logged after the console was closed, so the shutdown did not start: %v", log)
+	}
+	// The system gives a process 5 s after this event, and then ends it with
+	// STATUS_CONTROL_C_EXIT, as it does at once without a handler. With nothing
+	// to wait for, naya needs a small part of that, so 0 (SPEC §15) is expected
+	// here. With a running request it could not be: its 10 s are longer.
+	wantExitZero(t, p)
 }
 
 // The counterpart of TestCLI09_NoTerminal.
